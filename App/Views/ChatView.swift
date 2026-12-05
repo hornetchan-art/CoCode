@@ -10,6 +10,7 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var images: [UIImage] = []
+    @State private var pickingModel = false
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -124,6 +125,22 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(spacing: 8) {
+            HStack {
+                Button { pickingModel = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "cpu").font(.system(size: 11))
+                        Text(chat.model.isEmpty ? L.t("选择模型", "Choose model") : chat.model)
+                            .font(Theme.text(12.5, .medium)).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .overlay(Capsule().strokeBorder(Theme.faint, lineWidth: 1))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(chat.model.isEmpty ? Theme.yellow : Theme.haze)
+                Spacer()
+            }
             if !images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
@@ -178,6 +195,7 @@ struct ChatView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Theme.deep.ignoresSafeArea(edges: .bottom))
+        .sheet(isPresented: $pickingModel) { ModelPicker() }
     }
 
     private var conversationMenu: some View {
@@ -282,5 +300,79 @@ struct ApprovalCard: View {
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 12).fill(Theme.deep))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.yellow.opacity(0.6), lineWidth: 1))
+    }
+}
+
+
+/// Searchable model list; a typed name can be used even if it isn't listed.
+struct ModelPicker: View {
+    @EnvironmentObject private var chat: ChatEngine
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var loading = false
+
+    private var filtered: [AnthropicClient.Model] {
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return chat.models }
+        return chat.models.filter { $0.id.lowercased().contains(q) || $0.name.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let typed = search.trimmingCharacters(in: .whitespaces)
+                if !typed.isEmpty, !chat.models.contains(where: { $0.id == typed }) {
+                    Button { choose(typed) } label: {
+                        Label(L.t("使用“\(typed)”", "Use “\(typed)”"), systemImage: "keyboard")
+                    }
+                    .listRowBackground(Theme.wash)
+                }
+                ForEach(filtered) { model in
+                    Button { choose(model.id) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.name).font(Theme.text(15))
+                                if model.name != model.id { Text(model.id).font(Theme.mono(11.5)).foregroundStyle(Theme.haze) }
+                            }
+                            Spacer()
+                            Text(ChatProtocol.current.resolved(for: model.id) == .anthropic ? "Claude" : "OpenAI")
+                                .font(Theme.text(11)).foregroundStyle(Theme.haze)
+                            if model.id == chat.model { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                }
+                if chat.models.isEmpty {
+                    Text(chat.modelsError.map { L.t("拿不到模型列表：", "Couldn't fetch models: ") + $0 }
+                         ?? L.t("还没有模型列表。可以直接在上面输入模型名。", "No model list yet. Type a model name above."))
+                        .font(Theme.text(13)).foregroundStyle(Theme.haze)
+                        .listRowBackground(Color.clear)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: L.t("搜索或输入模型名", "Search or type a model name"))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .pageStyle()
+            .foregroundStyle(Theme.ink)
+            .navigationTitle(L.t("模型", "Model"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L.t("关闭", "Close")) { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { loading = true; Task { await chat.loadModels(); loading = false } } label: {
+                        if loading { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                    }
+                }
+            }
+            .task { if chat.models.isEmpty { await chat.loadModels() } }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func choose(_ id: String) {
+        chat.model = id
+        dismiss()
     }
 }
