@@ -88,9 +88,24 @@ struct TaskRow: View {
             .foregroundStyle(Theme.haze)
             .lineLimit(1)
             if let date = task.updatedDate {
-                Text(date, style: .relative).font(Theme.text(12)).foregroundStyle(Theme.haze)
+                Group {
+                    if task.isActive {
+                        // Live counter only while it runs.
+                        (Text(L.t("已运行 ", "Running for ")) + Text(date, style: .relative))
+                    } else {
+                        Text(Self.finished(date))
+                    }
+                }
+                .font(Theme.text(12)).foregroundStyle(Theme.haze)
             }
         }
+    }
+
+    /// "11:18" today, otherwise "12月5日 11:18".
+    static func finished(_ date: Date) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        let when = Calendar.current.isDateInToday(date) ? time : date.formatted(.dateTime.month().day()) + " " + time
+        return L.t("结束于 ", "Ended ") + when
     }
 
     private var color: Color {
