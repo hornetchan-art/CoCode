@@ -8,6 +8,7 @@ struct CoCodeApp: App {
     @StateObject private var chat: ChatEngine
 
     init() {
+        CrashLog.install()
         let browser = BrowserController()
         let tasks = TaskCenter()
         _browser = StateObject(wrappedValue: browser)

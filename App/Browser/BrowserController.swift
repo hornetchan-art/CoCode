@@ -7,7 +7,8 @@ import WebKit
 /// logins here are separate from Safari's (they persist in the app).
 @MainActor
 final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
-    let webView: WKWebView
+    /// Created on first use rather than at app launch.
+    private(set) lazy var webView: WKWebView = makeWebView()
     @Published private(set) var url: URL?
     @Published private(set) var title = ""
     @Published private(set) var isLoading = false
@@ -18,17 +19,18 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
     private var loadWaiters: [CheckedContinuation<Void, Never>] = []
     private let world = WKContentWorld.world(name: "CoCode")
 
-    override init() {
+    private func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
-        webView = WKWebView(frame: .zero, configuration: config)
-        super.init()
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        webView.allowsBackForwardNavigationGestures = true
-        webView.isOpaque = false
-        webView.backgroundColor = UIColor(Theme.page)
+        // A real initial size: snapshots and layout code misbehave with a zero frame.
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: config)
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        view.allowsBackForwardNavigationGestures = true
+        view.isOpaque = false
+        view.backgroundColor = UIColor(red: 0x1B / 255, green: 0x3B / 255, blue: 0x8F / 255, alpha: 1)
+        return view
     }
 
     // MARK: - Navigation
@@ -127,10 +129,28 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
     }
 }
 
-/// Hosts the shared WKWebView in SwiftUI.
+/// Hosts the shared WKWebView in SwiftUI. SwiftUI owns the container; the web
+/// view moves into whichever container is on screen, so it's never handed to
+/// SwiftUI directly (which can crash if SwiftUI rebuilds the view).
 struct WebViewHost: UIViewRepresentable {
     let controller: BrowserController
 
-    func makeUIView(context _: Context) -> WKWebView { controller.webView }
-    func updateUIView(_: WKWebView, context _: Context) {}
+    func makeUIView(context _: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .clear
+        attach(to: container)
+        return container
+    }
+
+    func updateUIView(_ container: UIView, context _: Context) {
+        if controller.webView.superview !== container { attach(to: container) }
+    }
+
+    private func attach(to container: UIView) {
+        let webView = controller.webView
+        webView.removeFromSuperview()
+        webView.frame = container.bounds
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(webView)
+    }
 }

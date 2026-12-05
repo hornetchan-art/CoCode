@@ -9,6 +9,7 @@ struct SettingsView: View {
     @AppStorage(BrowserConfirm.key) private var confirm = BrowserConfirm.risky.rawValue
     @State private var editing: Server?
     @State private var copied = false
+    @State private var crash = CrashLog.last
 
     var body: some View {
         NavigationStack {
@@ -103,6 +104,16 @@ struct SettingsView: View {
                         4. Pick "My Mac" as the browser for a new task. Works while the script runs.
                         """))
                         .font(Theme.text(13.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let crash {
+                        section(L.t("上次闪退", "Last crash")) {
+                            Text(crash).font(Theme.mono(10.5)).foregroundStyle(Theme.haze).textSelection(.enabled).lineLimit(30)
+                            HStack {
+                                Button(L.t("复制", "Copy")) { UIPasteboard.general.string = crash }.buttonStyle(PillButtonStyle(filled: true))
+                                Button(L.t("清除", "Clear")) { CrashLog.clear(); self.crash = nil }.buttonStyle(PillButtonStyle())
+                            }
+                        }
                     }
 
                     section(L.t("关于", "About")) {
