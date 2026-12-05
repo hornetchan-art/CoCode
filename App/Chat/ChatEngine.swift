@@ -205,7 +205,8 @@ final class ChatEngine: ObservableObject {
                 // The model picked in Settings applies to every chat, old ones included.
             let activeModel = model
             reply = try await client.stream(model: activeModel,
-                                                system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel, shortcuts: shortcutList, hasGitHub: hasGitHub),
+                                                system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel, shortcuts: shortcutList, hasGitHub: hasGitHub,
+                                                                                 vpsUser: tasks.currentServer?.user),
                                                 messages: conversation.apiMessages(), tools: tools) { [weak self] delta in
                     self?.streamingText += delta
                 }

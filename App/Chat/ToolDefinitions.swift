@@ -93,7 +93,7 @@ enum ToolDefinitions {
     }
 
     static func systemPrompt(hasVPS: Bool, model: String, shortcuts: [ShortcutInfo] = [], hasGitHub: Bool = false,
-                             now: Date = Date()) -> String {
+                             vpsUser: String? = nil, now: Date = Date()) -> String {
         let date = ISO8601DateFormatter.string(from: now, timeZone: .current, formatOptions: [.withFullDate])
         var text = """
         You are CoCode, an assistant on the user's iPhone. Today is \(date). Reply in the user's language.
@@ -132,6 +132,9 @@ enum ToolDefinitions {
             long jobs that should continue after the app closes, use vps_start_task (Claude Code on the server) \
             with complete instructions, then check it with vps_task_status. Prefer mode "ask" unless the user \
             said otherwise.
+
+            You log in to the VPS as "\(vpsUser ?? "the configured user")"\
+            \(vpsUser == "root" ? "." : "; its home is ~ (/home/\(vpsUser ?? "user")). /root isn't readable by this user, so put task folders under ~.")
 
             If a task fails because Claude Code or CoCode isn't set up, set the server up yourself with \
             vps_run_command, checking each result before the next step:

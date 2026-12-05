@@ -106,8 +106,10 @@ struct TaskRow: View {
 /// Start a Claude Code task: folder, what to do, how much it may do alone.
 struct NewTaskSheet: View {
     @EnvironmentObject private var tasks: TaskCenter
+    @EnvironmentObject private var chat: ChatEngine
     @Environment(\.dismiss) private var dismiss
     @State private var folder = "~"
+    @State private var model = ""
     @State private var prompt = ""
     @State private var mode: TaskMode = .ask
     @State private var browser: TaskBrowser = .none
@@ -123,7 +125,7 @@ struct NewTaskSheet: View {
                         TextField("~/project", text: $folder)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .font(Theme.mono(14)).fieldStyle()
-                        let recent = tasks.currentServer?.recentFolders ?? []
+                        let recent = tasks.currentServer?.usableFolders ?? []
                         if !recent.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack { ForEach(recent, id: \.self) { f in Button(f) { folder = f }.buttonStyle(PillButtonStyle(filled: f == folder)) } }
@@ -139,6 +141,17 @@ struct NewTaskSheet: View {
                     section(L.t("权限", "Permissions")) {
                         HStack { ForEach(TaskMode.allCases) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) } }
                         Text(mode.hint).font(Theme.text(12.5)).foregroundStyle(mode == .auto ? Theme.orange : Theme.haze)
+                    }
+                    section(L.t("模型", "Model")) {
+                        let choices = ClaudeCodeModels.choices(chat.models.map(\.id))
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack {
+                                Button(L.t("服务器默认", "Server default")) { model = "" }.buttonStyle(PillButtonStyle(filled: model.isEmpty))
+                                ForEach(choices, id: \.self) { m in Button(m) { model = m }.buttonStyle(PillButtonStyle(filled: model == m)) }
+                            }
+                        }
+                        Text(L.t("“服务器默认”是一键设置时配的模型。", "Server default is the model set up by Set up."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
                     }
                     section(L.t("浏览器", "Browser")) {
                         HStack { ForEach(TaskBrowser.allCases) { b in Button(b.title) { browser = b }.buttonStyle(PillButtonStyle(filled: browser == b)) } }
@@ -161,7 +174,7 @@ struct NewTaskSheet: View {
                         .disabled(starting || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .onAppear { folder = tasks.currentServer?.recentFolders.first ?? "~" }
+            .onAppear { folder = tasks.currentServer?.usableFolders.first ?? "~" }
         }
     }
 
@@ -207,7 +220,8 @@ struct NewTaskSheet: View {
         starting = true
         defer { starting = false }
         do {
-            try await tasks.start(folder: folder.trimmingCharacters(in: .whitespaces), prompt: prompt, mode: mode, browser: browser)
+            try await tasks.start(folder: folder.trimmingCharacters(in: .whitespaces), prompt: prompt, mode: mode, browser: browser,
+                                  model: model.isEmpty ? nil : model)
             dismiss()
         } catch {
             self.error = error.localizedDescription

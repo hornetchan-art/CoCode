@@ -25,6 +25,11 @@ struct Server: Codable, Identifiable, Hashable {
 
     var label: String { name.isEmpty ? "\(user)@\(host)" : name }
 
+    /// Recent folders usable by this login: root's home is off limits to others.
+    var usableFolders: [String] {
+        user == "root" ? recentFolders : recentFolders.filter { !($0 == "/root" || $0.hasPrefix("/root/")) }
+    }
+
     mutating func remember(folder: String) {
         recentFolders.removeAll { $0 == folder }
         recentFolders.insert(folder, at: 0)

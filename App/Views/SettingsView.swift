@@ -233,6 +233,7 @@ struct SettingsView: View {
 /// Add or edit a server; test the connection and install CoCode on it.
 struct ServerEditor: View {
     @EnvironmentObject private var tasks: TaskCenter
+    @EnvironmentObject private var chat: ChatEngine
     @Environment(\.dismiss) private var dismiss
     @State var server: Server
     @State private var password = ""
@@ -327,7 +328,7 @@ struct ServerEditor: View {
                         Text(L.t("可以直接用 App 里填的接口地址和 Key（存到服务器的 ~/.cocode/env，权限 600，只给 CoCode 启动的任务用）。也可以用 Claude 订阅：清除后在服务器上运行一次 claude 登录。",
                                  "Use the base URL and key from this app (saved to ~/.cocode/env on the server, mode 600, used only by tasks CoCode starts). Or use a Claude subscription: clear them and run claude once on the server to sign in."))
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
-                        TextField(L.t("模型（可选，比如网关只认某些模型名时填）", "Model (optional, if your gateway only accepts certain names)"), text: $claudeModel)
+                        TextField(L.t("默认模型（可选，空着就自动从网关的列表里挑 claude 模型）", "Default model (optional; empty picks a claude model from the gateway's list)"), text: $claudeModel)
                             .textInputAutocapitalization(.never).autocorrectionDisabled().font(Theme.mono(13)).fieldStyle()
                         HStack {
                             Button(L.t("用 App 的 Key", "Use the app's key")) { Task { await useAppKey() } }
@@ -493,15 +494,10 @@ struct ServerEditor: View {
 
         i = step(L.t("给 Claude Code 配 Key", "Give Claude Code a key"))
         set(i, .running)
-        if let key = Keychain.string(for: AnthropicClient.keyAccount) {
-            let base = AnthropicClient.normalize(UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey)).absoluteString
-            let model = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let (env, summary) = await claudeEnv() {
             do {
-                try await tasks.setClaudeEnv(on: server, [
-                    "ANTHROPIC_BASE_URL": base == "https://api.anthropic.com" ? "" : base,
-                    "ANTHROPIC_API_KEY": key, "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_MODEL": model,
-                ])
-                set(i, .done, base)
+                try await tasks.setClaudeEnv(on: server, env)
+                set(i, .done, summary)
             } catch {
                 set(i, .failed, error.localizedDescription)
                 return
@@ -546,25 +542,35 @@ struct ServerEditor: View {
         return false
     }
 
+    /// Base URL, key and model names for Claude Code, from the app's settings and
+    /// the endpoint's model list. Returns nil without a key.
+    private func claudeEnv() async -> (env: [String: String], summary: String)? {
+        guard let key = Keychain.string(for: AnthropicClient.keyAccount) else { return nil }
+        if chat.models.isEmpty { await chat.loadModels() }
+        let base = AnthropicClient.normalize(UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey)).absoluteString
+        let typed = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferred = typed.isEmpty ? (chat.model.lowercased().contains("claude") ? chat.model : nil) : typed
+        var env = ClaudeCodeModels.env(available: chat.models.map(\.id), main: preferred)
+        env["ANTHROPIC_BASE_URL"] = base == "https://api.anthropic.com" ? "" : base
+        env["ANTHROPIC_API_KEY"] = key
+        env["ANTHROPIC_AUTH_TOKEN"] = ""
+        let model = env["ANTHROPIC_MODEL"] ?? ""
+        let summary = base + (model.isEmpty ? L.t("（没找到 claude 模型，Claude Code 会用它的默认模型名）", " (no claude model found; Claude Code uses its default name)")
+                                            : L.t("，默认模型 \(model)", ", default model \(model)"))
+        return (env, summary)
+    }
+
     private func useAppKey() async {
-        guard let key = Keychain.string(for: AnthropicClient.keyAccount) else {
-            status = L.t("App 里还没填 Key，先在“设置 → Anthropic API”填好保存。", "No key in the app yet; save one under Settings → Anthropic API first.")
-            return
-        }
         persist()
         working = true
         defer { working = false }
-        let base = AnthropicClient.normalize(UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey)).absoluteString
-        let model = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let (env, summary) = await claudeEnv() else {
+            status = L.t("App 里还没填 Key，先在“设置 → Anthropic API”填好保存。", "No key in the app yet; save one under Settings → Anthropic API first.")
+            return
+        }
         do {
-            try await tasks.setClaudeEnv(on: server, [
-                // Unset for the official API, so Claude Code uses its default.
-                "ANTHROPIC_BASE_URL": base == "https://api.anthropic.com" ? "" : base,
-                "ANTHROPIC_API_KEY": key,
-                "ANTHROPIC_AUTH_TOKEN": "",
-                "ANTHROPIC_MODEL": model,
-            ])
-            status = L.t("配好了：服务器上的 Claude Code 现在用 \(base)。新开的任务生效。", "Done: Claude Code on the server now uses \(base). Applies to new tasks.")
+            try await tasks.setClaudeEnv(on: server, env)
+            status = L.t("配好了：\(summary)。新开的任务生效。", "Done: \(summary). Applies to new tasks.")
         } catch {
             status = error.localizedDescription
         }
@@ -575,7 +581,8 @@ struct ServerEditor: View {
         working = true
         defer { working = false }
         do {
-            try await tasks.setClaudeEnv(on: server, ["ANTHROPIC_BASE_URL": "", "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_MODEL": ""])
+            try await tasks.setClaudeEnv(on: server, ClaudeCodeModels.env(available: [], main: nil).mapValues { _ in "" }
+                .merging(["ANTHROPIC_BASE_URL": "", "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": ""]) { a, _ in a })
             status = L.t("清除了。在服务器上运行一次 claude，用 Claude 订阅登录。", "Cleared. Run claude once on the server and sign in with your Claude subscription.")
         } catch {
             status = error.localizedDescription

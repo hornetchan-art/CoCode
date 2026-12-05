@@ -500,7 +500,10 @@ def cmd_ls(arg):
          "git": os.path.isdir(os.path.join(path, ".git"))})
 
 
-ENV_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL")
+ENV_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL",
+            # Claude Code's opus/sonnet/haiku aliases and background model; gateways often use other names.
+            "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL")
 
 
 def cmd_setenv(arg=None):

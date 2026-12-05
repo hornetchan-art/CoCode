@@ -196,6 +196,9 @@ struct ChatTools {
             case "vps_start_task":
                 let folder = input["folder"]?.stringValue ?? "~"
                 let prompt = input["prompt"]?.stringValue ?? ""
+                if let user = tasks.currentServer?.user, user != "root", folder == "/root" || folder.hasPrefix("/root/") {
+                    return (.string("\(folder) belongs to root, and the VPS login is \(user), which can't read it. Use a folder under ~ (copy the project there as root first if needed)."), true)
+                }
                 let mode = TaskMode(rawValue: input["mode"]?.stringValue ?? "") ?? .ask
                 let browserChoice = TaskBrowser(rawValue: input["browser"]?.stringValue ?? "") ?? .none
                 let detail = "\(folder) · \(mode.title) · \(browserChoice.title)\n\n\(prompt)"
