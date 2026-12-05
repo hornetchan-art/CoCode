@@ -1,0 +1,239 @@
+import SwiftUI
+import UIKit
+
+struct SettingsView: View {
+    @EnvironmentObject private var tasks: TaskCenter
+    @EnvironmentObject private var chat: ChatEngine
+    @State private var apiKey = Keychain.string(for: AnthropicClient.keyAccount) ?? ""
+    @State private var baseURL = UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey) ?? ""
+    @AppStorage(BrowserConfirm.key) private var confirm = BrowserConfirm.risky.rawValue
+    @State private var editing: Server?
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    Text(L.t("设置", "Settings")).font(Theme.display(34)).kerning(-0.6).padding(.top, 12)
+
+                    section("Anthropic API") {
+                        SecureField("sk-ant-…", text: $apiKey).textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
+                        TextField(L.t("接口地址（可选，默认 api.anthropic.com）", "Base URL (optional, default api.anthropic.com)"), text: $baseURL)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
+                        Button(L.t("保存", "Save")) {
+                            Keychain.setString(apiKey, for: AnthropicClient.keyAccount)
+                            let trimmed = baseURL.trimmingCharacters(in: .whitespaces)
+                            UserDefaults.standard.set(trimmed.isEmpty ? nil : trimmed, forKey: AnthropicClient.baseURLKey)
+                            Task { await chat.loadModels() }
+                        }
+                        .buttonStyle(PillButtonStyle(filled: true))
+                        Text(L.t("Key 只存在这台手机的钥匙串里。对话直接从手机发给 Anthropic，按用量计费。",
+                                 "The key stays in this phone's Keychain. Chats go from the phone straight to Anthropic and are billed per use."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                    }
+
+                    section(L.t("浏览器操作前确认", "Confirm browser actions")) {
+                        HStack { ForEach(BrowserConfirm.allCases) { c in Button(c.title) { confirm = c.rawValue }.buttonStyle(PillButtonStyle(filled: confirm == c.rawValue)) } }
+                        Text(L.t("密码和支付输入框不管怎么设，都不会替你填。", "Password and payment fields are never filled for you, whatever this is set to."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                    }
+
+                    section(L.t("服务器", "Servers")) {
+                        ForEach(tasks.servers) { server in
+                            Button { editing = server } label: {
+                                Card {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(server.label).font(Theme.display(16))
+                                            Text("\(server.user)@\(server.host):\(String(server.port))").font(Theme.mono(12)).foregroundStyle(Theme.haze)
+                                        }
+                                        Spacer()
+                                        if server.id == tasks.currentServerID { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button(L.t("添加服务器", "Add server")) { editing = Server(name: "", host: "", user: "") }
+                            .buttonStyle(PillButtonStyle())
+                    }
+
+                    section(L.t("这台手机的 SSH 公钥", "This phone's SSH public key")) {
+                        Text(SSHKeys.publicKeyLine).font(Theme.mono(11.5)).foregroundStyle(Theme.haze).textSelection(.enabled)
+                        Button(copied ? L.t("已复制", "Copied") : L.t("复制公钥", "Copy public key")) {
+                            UIPasteboard.general.string = SSHKeys.publicKeyLine
+                            copied = true
+                        }
+                        .buttonStyle(PillButtonStyle())
+                        Text(L.t("在 VPS 上运行：echo '粘贴的公钥' >> ~/.ssh/authorized_keys", "On the VPS run: echo 'pasted key' >> ~/.ssh/authorized_keys"))
+                            .font(Theme.mono(12)).foregroundStyle(Theme.haze)
+                    }
+
+                    section(L.t("用我的 Mac 浏览器", "Use my Mac's browser")) {
+                        Text(L.t("""
+                        让 VPS 上的任务操作你 Mac 上的 Chrome：
+                        1. 在 Mac 上下载 mac/cocode-mac-bridge.sh（在 CoCode 的 GitHub 仓库里）。
+                        2. 终端里运行：bash cocode-mac-bridge.sh 用户名@你的VPS
+                        3. 它会打开一个单独的“CoCode”Chrome 窗口。需要登录的网站在这个窗口里登录一次。
+                        4. 新任务里浏览器选“我的 Mac”。脚本开着的时候才能用。
+                        """, """
+                        Lets VPS tasks drive Chrome on your Mac:
+                        1. On the Mac, download mac/cocode-mac-bridge.sh from CoCode's GitHub repository.
+                        2. In Terminal run: bash cocode-mac-bridge.sh user@your-vps
+                        3. It opens a separate "CoCode" Chrome window. Sign in to the sites you need there once.
+                        4. Pick "My Mac" as the browser for a new task. Works while the script runs.
+                        """))
+                        .font(Theme.text(13.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    section(L.t("关于", "About")) {
+                        Text(L.t("CoCode 是开源的。对话、密钥和服务器信息只存在这台手机上，没有统计脚本。",
+                                 "CoCode is open source. Chats, keys and server details stay on this phone; there's no analytics."))
+                            .font(Theme.text(13)).foregroundStyle(Theme.haze)
+                        Link("github.com/hornetchan-art/CoCode", destination: URL(string: "https://github.com/hornetchan-art/CoCode")!)
+                            .font(Theme.text(13))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 28)
+            }
+            .pageStyle()
+            .sheet(item: $editing) { server in ServerEditor(server: server) }
+        }
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(Theme.display(17))
+            content()
+        }
+    }
+}
+
+/// Add or edit a server; test the connection and install CoCode on it.
+struct ServerEditor: View {
+    @EnvironmentObject private var tasks: TaskCenter
+    @Environment(\.dismiss) private var dismiss
+    @State var server: Server
+    @State private var password = ""
+    @State private var status: String?
+    @State private var output: String?
+    @State private var working = false
+
+    var isNew: Bool { !tasks.servers.contains { $0.id == server.id } }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    field(L.t("名字（可选）", "Name (optional)"), text: $server.name)
+                    field(L.t("地址", "Host"), text: $server.host, keyboard: .URL)
+                    field(L.t("端口", "Port"), text: Binding(get: { String(server.port) }, set: { server.port = Int($0) ?? 22 }), keyboard: .numberPad)
+                    field(L.t("用户名", "User"), text: $server.user)
+                    HStack {
+                        Button(L.t("用 SSH 密钥", "SSH key")) { server.auth = .key }.buttonStyle(PillButtonStyle(filled: server.auth == .key))
+                        Button(L.t("用密码", "Password")) { server.auth = .password }.buttonStyle(PillButtonStyle(filled: server.auth == .password))
+                    }
+                    if server.auth == .password {
+                        SecureField(L.t("密码（存在钥匙串里）", "Password (kept in the Keychain)"), text: $password).fieldStyle()
+                    } else {
+                        Text(L.t("先把“设置”里的公钥加到服务器的 ~/.ssh/authorized_keys。", "Add the public key from Settings to ~/.ssh/authorized_keys on the server first."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                    }
+                    if let key = currentHostKey {
+                        Text(L.t("主机密钥：", "Host key: ") + SSHKeys.fingerprint(openSSHLine: key)).font(Theme.mono(11.5)).foregroundStyle(Theme.haze)
+                        Button(L.t("忘记主机密钥", "Forget host key")) { tasks.forgetHostKey(server.id); server.hostKey = nil }
+                            .buttonStyle(PillButtonStyle())
+                    }
+                    HStack {
+                        Button(L.t("测试连接", "Test connection")) { Task { await test() } }.buttonStyle(PillButtonStyle(filled: true))
+                        Button(L.t("在服务器上安装", "Install on server")) { Task { await install() } }.buttonStyle(PillButtonStyle())
+                    }
+                    .disabled(working || server.host.isEmpty || server.user.isEmpty)
+                    if working { ProgressView().tint(Theme.ink) }
+                    if let status { Text(status).font(Theme.text(13.5)).fixedSize(horizontal: false, vertical: true) }
+                    if let output {
+                        ScrollView(.horizontal) {
+                            Text(output).font(Theme.mono(11)).foregroundStyle(Theme.haze).textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 260)
+                    }
+                    Text(L.t("安装也可以自己在服务器上跑：", "Or install it yourself on the server:")).font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                    Text(RemoteRunner.installCommand).font(Theme.mono(11)).foregroundStyle(Theme.haze).textSelection(.enabled)
+                    if !isNew {
+                        Button(L.t("删除这台服务器", "Delete this server"), role: .destructive) {
+                            if let saved = tasks.servers.first(where: { $0.id == server.id }) { tasks.delete(saved) }
+                            dismiss()
+                        }
+                        .buttonStyle(PillButtonStyle())
+                        .padding(.top, 12)
+                    }
+                }
+                .padding(20)
+            }
+            .pageStyle()
+            .navigationTitle(isNew ? L.t("添加服务器", "Add server") : server.label)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L.t("取消", "Cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L.t("保存", "Save")) { persist(); dismiss() }.disabled(server.host.isEmpty || server.user.isEmpty)
+                }
+            }
+        }
+    }
+
+    private var currentHostKey: String? {
+        tasks.servers.first { $0.id == server.id }?.hostKey ?? server.hostKey
+    }
+
+    private func persist() {
+        server.host = server.host.trimmingCharacters(in: .whitespaces)
+        server.user = server.user.trimmingCharacters(in: .whitespaces)
+        if let saved = tasks.servers.first(where: { $0.id == server.id }) { server.hostKey = saved.hostKey }
+        if server.auth == .password, !password.isEmpty { Keychain.setString(password, for: server.passwordAccount) }
+        tasks.save(server)
+    }
+
+    private func test() async {
+        persist()
+        working = true
+        defer { working = false }
+        output = nil
+        do {
+            let check = try await tasks.check(server)
+            var lines: [String] = [L.t("连接成功。", "Connected.")]
+            lines.append(check.claude != nil ? "Claude Code: \(check.claudeVersion ?? "✓")" : L.t("没找到 Claude Code，点“在服务器上安装”。", "Claude Code not found; tap Install on server."))
+            lines.append(check.npx != nil ? L.t("Node.js：有（浏览器功能可用）", "Node.js: yes (browser features available)") : L.t("Node.js：没有（浏览器功能不可用）", "Node.js: missing (no browser features)"))
+            if check.root { lines.append(L.t("你在用 root 登录：“全部放行”模式会被 Claude Code 拒绝，建议另建一个普通用户。", "You're logged in as root: Claude Code refuses Allow all mode; a regular user is better.")) }
+            lines.append(check.macBridge ? L.t("Mac 浏览器桥接：已连上", "Mac bridge: connected") : L.t("Mac 浏览器桥接：没开", "Mac bridge: not running"))
+            status = lines.joined(separator: "\n")
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func install() async {
+        persist()
+        working = true
+        defer { working = false }
+        status = L.t("正在安装，可能要几分钟…", "Installing, this can take a few minutes…")
+        do {
+            let result = try await tasks.install(on: server)
+            output = String(result.stdout.suffix(6000))
+            status = result.exitCode == 0
+                ? L.t("装好了。还要在服务器上运行一次 claude 登录（或在 ~/.cocode/env 里写 ANTHROPIC_API_KEY）。", "Installed. Run claude once on the server to sign in (or put ANTHROPIC_API_KEY in ~/.cocode/env).")
+                : L.t("安装出错了，看下面的输出。需要 sudo 的步骤请在服务器上手动运行安装命令。", "The installer hit an error; see the output. For steps that need sudo, run the install command on the server yourself.")
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func field(_ title: String, text: Binding<String>, keyboard: UIKeyboardType = .default) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+            TextField("", text: text).keyboardType(keyboard).textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
+        }
+    }
+}

@@ -1,0 +1,183 @@
+import Foundation
+import UIKit
+
+/// Conversations with Claude through the Messages API, with tools for the
+/// in-app browser and the VPS. One reply can take several tool rounds.
+@MainActor
+final class ChatEngine: ObservableObject {
+    @Published private(set) var conversations: [Conversation] = []
+    @Published var currentID: UUID?
+    @Published private(set) var streamingText = ""
+    @Published private(set) var busy = false
+    @Published var error: String?
+    /// A step waiting for the user's OK.
+    @Published private(set) var pendingApproval: ApprovalPrompt?
+    @Published private(set) var models: [AnthropicClient.Model] = []
+    @Published var model: String {
+        didSet { UserDefaults.standard.set(model, forKey: "chatModel") }
+    }
+
+    let browser: BrowserController
+    let tasks: TaskCenter
+    private var approvalContinuation: CheckedContinuation<Bool, Never>?
+    private var running: Task<Void, Never>?
+    static let maxRounds = 30
+
+    init(browser: BrowserController, tasks: TaskCenter) {
+        self.browser = browser
+        self.tasks = tasks
+        model = UserDefaults.standard.string(forKey: "chatModel") ?? ""
+        conversations = (Persistence.load([Conversation].self, from: "conversations.json") ?? [])
+            .sorted { $0.updated > $1.updated }
+        currentID = conversations.first?.id
+    }
+
+    var current: Conversation? { conversations.first { $0.id == currentID } }
+
+    func newConversation() {
+        if let current, current.messages.isEmpty { return }
+        let conversation = Conversation(model: model.isEmpty ? nil : model)
+        conversations.insert(conversation, at: 0)
+        currentID = conversation.id
+    }
+
+    func delete(_ id: UUID) {
+        conversations.removeAll { $0.id == id }
+        if currentID == id { currentID = conversations.first?.id }
+        save()
+    }
+
+    func loadModels() async {
+        guard let client = AnthropicClient() else { return }
+        do {
+            models = try await client.models()
+            if model.isEmpty || !models.contains(where: { $0.id == model }) {
+                // Prefer a Sonnet-class model for everyday chat; fall back to the newest.
+                model = models.first { $0.id.contains("sonnet") }?.id ?? models.first?.id ?? model
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    // MARK: - Sending
+
+    func send(_ text: String, images: [UIImage] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, !trimmed.isEmpty || !images.isEmpty else { return }
+        if current == nil { newConversation() }
+        guard let id = currentID else { return }
+
+        var content: [JSONValue] = images.compactMap { image in
+            guard let data = Self.jpeg(image) else { return nil }
+            return ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": .string(data.base64EncodedString())]]
+        }
+        if !trimmed.isEmpty { content.append(["type": "text", "text": .string(trimmed)]) }
+        mutate(id) { conversation in
+            conversation.messages.append(["role": "user", "content": .array(content)])
+            if conversation.title.isEmpty { conversation.title = String(trimmed.prefix(40)) }
+        }
+        running = Task { await respond(in: id) }
+    }
+
+    func cancel() {
+        running?.cancel()
+        answer(false)
+    }
+
+    func answer(_ allow: Bool) {
+        pendingApproval = nil
+        approvalContinuation?.resume(returning: allow)
+        approvalContinuation = nil
+    }
+
+    private func ask(_ prompt: ApprovalPrompt) async -> Bool {
+        if Task.isCancelled { return false }
+        return await withCheckedContinuation { continuation in
+            approvalContinuation = continuation
+            pendingApproval = prompt
+        }
+    }
+
+    private func respond(in id: UUID) async {
+        guard let client = AnthropicClient() else {
+            error = AnthropicError.noKey.localizedDescription
+            return
+        }
+        if model.isEmpty { await loadModels() }
+        guard !model.isEmpty else { return }
+        busy = true
+        error = nil
+        defer {
+            busy = false
+            streamingText = ""
+            save()
+        }
+        let hasVPS = tasks.currentServer != nil
+        let tools = ToolDefinitions.browser + (hasVPS ? ToolDefinitions.vps : [])
+        let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0) ?? false })
+
+        for _ in 0 ..< Self.maxRounds {
+            guard let conversation = conversations.first(where: { $0.id == id }) else { return }
+            streamingText = ""
+            let reply: MessageStream
+            do {
+                reply = try await client.stream(model: conversation.model ?? model,
+                                                system: ToolDefinitions.systemPrompt(hasVPS: hasVPS),
+                                                messages: conversation.apiMessages(), tools: tools) { [weak self] _, delta in
+                    self?.streamingText += delta
+                }
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
+            } catch {
+                self.error = error.localizedDescription
+                return
+            }
+            let content = reply.content
+            if !content.isEmpty {
+                mutate(id) { $0.messages.append(["role": "assistant", "content": .array(content)]) }
+            }
+            streamingText = ""
+            guard reply.stopReason == "tool_use", !reply.toolUses.isEmpty else { return }
+
+            var results: [JSONValue] = []
+            for use in reply.toolUses {
+                let toolID = use["id"]?.stringValue ?? ""
+                if Task.isCancelled {
+                    results.append(["type": "tool_result", "tool_use_id": .string(toolID), "content": "Cancelled by the user.", "is_error": true])
+                    continue
+                }
+                let (output, isError) = await runner.run(name: use["name"]?.stringValue ?? "", input: use["input"] ?? .null)
+                results.append(["type": "tool_result", "tool_use_id": .string(toolID), "content": output, "is_error": .bool(isError)])
+            }
+            // Every tool_use must get a tool_result, or the next request fails.
+            mutate(id) { $0.messages.append(["role": "user", "content": .array(results)]) }
+            if Task.isCancelled { return }
+        }
+        error = L.t("这一轮操作太多，先停在这里。说“继续”可以接着做。", "Stopped after many steps. Say “continue” to keep going.")
+    }
+
+    // MARK: - Helpers
+
+    private func mutate(_ id: UUID, _ change: (inout Conversation) -> Void) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        change(&conversations[index])
+        conversations[index].updated = Date()
+        save()
+    }
+
+    private func save() {
+        Persistence.save(conversations, to: "conversations.json")
+    }
+
+    /// Downscaled to 1568 px on the long side, the size Claude reads images at.
+    private static func jpeg(_ image: UIImage) -> Data? {
+        let longest = max(image.size.width, image.size.height)
+        let scale = min(1, 1568 / max(1, longest))
+        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let resized = UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        return resized.jpegData(compressionQuality: 0.75)
+    }
+}

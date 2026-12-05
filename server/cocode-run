@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""CoCode task runner. The iPhone app calls this over SSH.
+
+Every task lives in ~/.cocode/tasks/<id>/:
+  meta.json      what was asked, session id, status
+  events.jsonl   Claude Code's stream-json output, appended across follow-ups
+  approvals/     <req>.json written by cocode-approve, <req>.answer by the app
+  files/         screenshots and other browser output
+
+Commands (arguments that carry user text are base64 JSON, so nothing typed
+in the app is ever interpreted by the shell):
+  cocode-run version
+  cocode-run start <b64json>      {id, cwd, prompt, mode, browser, model?}
+  cocode-run follow <b64json>     {id, prompt, mode?, nonce?}
+  cocode-run poll <id> <offset>   new events since offset, status, approvals
+  cocode-run answer <id> <req> <b64json>   {allow: bool, message?}
+  cocode-run stop <id>
+  cocode-run list
+  cocode-run delete <id>
+  cocode-run ls <b64path>         directories under a path, for the folder picker
+  cocode-run file <id> <name>     base64 of a file in files/ (screenshots)
+
+Python 3.8+ standard library only.
+"""
+
+import base64
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+VERSION = 1
+HOME = os.path.expanduser("~")
+ROOT = os.path.join(HOME, ".cocode")
+TASKS = os.path.join(ROOT, "tasks")
+BIN = os.path.join(ROOT, "bin")
+ENV_FILE = os.path.join(ROOT, "env")
+BROWSER_PROFILE = os.path.join(ROOT, "browser-profile")
+PLAYWRIGHT_MCP = "@playwright/mcp@0.0.86"
+# The Mac bridge forwards the Mac's Chrome DevTools port here (see mac/).
+# Same number on both ends: Chrome puts its own port in the WebSocket URL it hands out.
+MAC_PORT = 9333
+MAC_CDP = "http://127.0.0.1:%d" % MAC_PORT
+POLL_CHUNK = 512 * 1024
+
+MODES = {
+    # CoCode mode -> (claude --permission-mode, ask the phone for other tools)
+    "plan": ("plan", False),
+    "ask": ("default", True),
+    "edits": ("acceptEdits", True),
+    "auto": ("bypassPermissions", False),
+}
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False))
+    sys.stdout.write("\n")
+
+
+def fail(message, code=1):
+    out({"error": message})
+    sys.exit(code)
+
+
+def decode_arg(value):
+    try:
+        return json.loads(base64.b64decode(value).decode("utf-8"))
+    except Exception:
+        fail("bad argument")
+
+
+def safe_id(value):
+    if not value or len(value) > 64 or not all(c.isalnum() or c in "-_" for c in value):
+        fail("bad id")
+    return value
+
+
+def task_dir(task_id):
+    return os.path.join(TASKS, safe_id(task_id))
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def load_env():
+    """~/.cocode/env holds KEY=VALUE lines, for example ANTHROPIC_API_KEY."""
+    env = dict(os.environ)
+    extra_path = [os.path.join(HOME, ".local", "bin"), os.path.join(HOME, ".claude", "local"),
+                  os.path.join(HOME, ".npm-global", "bin"), "/usr/local/bin"]
+    env["PATH"] = os.pathsep.join(extra_path + [env.get("PATH", "/usr/bin:/bin")])
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                env[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return env
+
+
+def which(name, env):
+    return shutil.which(name, path=env["PATH"])
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def current_status(meta):
+    status = meta.get("status", "unknown")
+    if status in ("running", "waiting") and not pid_alive(meta.get("pid")):
+        return "failed"
+    return status
+
+
+# ---------- commands ----------
+
+def cmd_version():
+    env = load_env()
+    claude = which("claude", env)
+    claude_version = None
+    if claude:
+        try:
+            claude_version = subprocess.run([claude, "--version"], capture_output=True, text=True,
+                                            timeout=20, env=env).stdout.strip()
+        except Exception:
+            pass
+    out({
+        "version": VERSION,
+        "claude": claude,
+        "claudeVersion": claude_version,
+        "node": which("node", env),
+        "npx": which("npx", env),
+        "apiKey": bool(env.get("ANTHROPIC_API_KEY")),
+        "root": os.geteuid() == 0,
+        "home": HOME,
+        "macBridge": port_open(MAC_PORT),
+    })
+
+
+def port_open(port):
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def mcp_config(directory, browser):
+    servers = {
+        "cocode": {
+            "command": sys.executable,
+            "args": [os.path.join(BIN, "cocode-approve"), directory],
+        }
+    }
+    files = os.path.join(directory, "files")
+    if browser == "vps":
+        servers["playwright"] = {
+            "command": "npx",
+            "args": ["-y", PLAYWRIGHT_MCP, "--headless", "--user-data-dir", BROWSER_PROFILE,
+                     "--output-dir", files, "--viewport-size", "1280x800"]
+                    + (["--no-sandbox"] if os.geteuid() == 0 else []),
+        }
+    elif browser == "mac":
+        servers["playwright"] = {
+            "command": "npx",
+            "args": ["-y", PLAYWRIGHT_MCP, "--cdp-endpoint", MAC_CDP, "--output-dir", files],
+        }
+    path = os.path.join(directory, "mcp.json")
+    write_json(path, {"mcpServers": servers})
+    return path
+
+
+def launch(directory, meta, prompt):
+    """Starts a detached supervisor that runs claude and records the outcome."""
+    meta["status"] = "running"
+    meta["runs"] = meta.get("runs", 0) + 1
+    meta["updated"] = time.time()
+    meta["lastPrompt"] = prompt
+    meta.pop("exitCode", None)
+    write_json(os.path.join(directory, "meta.json"), meta)
+    with open(os.path.join(directory, "prompt.txt"), "w", encoding="utf-8") as f:
+        f.write(prompt)
+    log = open(os.path.join(directory, "supervisor.log"), "ab")
+    process = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "_supervise", meta["id"]],
+        stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        start_new_session=True, close_fds=True,
+    )
+    meta["pid"] = process.pid
+    write_json(os.path.join(directory, "meta.json"), meta)
+
+
+def cmd_start(arg):
+    req = decode_arg(arg)
+    directory = task_dir(req.get("id"))
+    if os.path.exists(directory):
+        # A retried request (the connection dropped after the first one ran).
+        meta = read_json(os.path.join(directory, "meta.json"))
+        if meta:
+            out({"ok": True, "status": current_status(meta)})
+            return
+        fail("task exists")
+    cwd = os.path.expanduser(req.get("cwd") or "~")
+    if not os.path.isdir(cwd):
+        fail("folder not found: " + cwd)
+    mode = req.get("mode", "ask")
+    if mode not in MODES:
+        fail("bad mode")
+    browser = req.get("browser", "none")
+    if browser not in ("none", "vps", "mac"):
+        fail("bad browser")
+    prompt = (req.get("prompt") or "").strip()
+    if not prompt:
+        fail("empty prompt")
+    os.makedirs(os.path.join(directory, "approvals"), exist_ok=True)
+    os.makedirs(os.path.join(directory, "files"), exist_ok=True)
+    open(os.path.join(directory, "events.jsonl"), "a").close()
+    meta = {
+        "id": req["id"], "cwd": cwd, "mode": mode, "browser": browser,
+        "model": req.get("model") or None, "title": prompt.splitlines()[0][:120],
+        "created": time.time(), "sessionId": None, "costUsd": 0.0,
+    }
+    launch(directory, meta, prompt)
+    out({"ok": True, "status": "running"})
+
+
+def cmd_follow(arg):
+    req = decode_arg(arg)
+    directory = task_dir(req.get("id"))
+    meta = read_json(os.path.join(directory, "meta.json"))
+    if meta is None:
+        fail("no such task")
+    nonce = req.get("nonce")
+    if nonce and meta.get("lastNonce") == nonce:
+        out({"ok": True, "status": current_status(meta)})  # Retried request.
+        return
+    if current_status(meta) in ("running", "waiting"):
+        fail("task is still running")
+    meta["lastNonce"] = nonce
+    prompt = (req.get("prompt") or "").strip()
+    if not prompt:
+        fail("empty prompt")
+    if req.get("mode") in MODES:
+        meta["mode"] = req["mode"]
+    launch(directory, meta, prompt)
+    out({"ok": True, "status": "running"})
+
+
+def cmd_supervise(task_id):
+    directory = task_dir(task_id)
+    meta_path = os.path.join(directory, "meta.json")
+    meta = read_json(meta_path)
+    env = load_env()
+    claude = which("claude", env)
+    events_path = os.path.join(directory, "events.jsonl")
+    events = open(events_path, "ab", buffering=0)
+
+    def note(kind, text):
+        line = {"type": "cocode", "subtype": kind, "text": text, "time": time.time()}
+        events.write((json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    with open(os.path.join(directory, "prompt.txt"), encoding="utf-8") as f:
+        prompt = f.read()
+    note("prompt", prompt)
+
+    if not claude:
+        note("error", "claude not found; run the CoCode installer on this server")
+        finish(meta_path, "failed", 127)
+        return
+
+    permission_mode, ask_phone = MODES[meta["mode"]]
+    cmd = [claude, "-p", prompt, "--output-format", "stream-json", "--verbose",
+           "--permission-mode", permission_mode,
+           "--mcp-config", mcp_config(directory, meta["browser"])]
+    if ask_phone:
+        cmd += ["--permission-prompt-tool", "mcp__cocode__approve"]
+    if meta.get("model"):
+        cmd += ["--model", meta["model"]]
+    if meta.get("sessionId"):
+        cmd += ["--resume", meta["sessionId"]]
+    if meta["browser"] != "none":
+        # Browser tools are what the user asked for; don't make them approve every page load.
+        cmd += ["--allowedTools", "mcp__playwright__browser_snapshot,mcp__playwright__browser_take_screenshot,"
+                "mcp__playwright__browser_navigate,mcp__playwright__browser_wait_for,"
+                "mcp__playwright__browser_tabs,mcp__playwright__browser_navigate_back"]
+
+    # Own process group, so stop can end claude and its MCP servers together
+    # while this supervisor survives to record the session id.
+    process = subprocess.Popen(cmd, cwd=meta["cwd"], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    meta["claudePid"] = process.pid
+    write_json(meta_path, meta)
+
+    stderr_lines = []
+
+    def read_stderr():
+        for raw in process.stderr:
+            stderr_lines.append(raw.decode("utf-8", "replace"))
+            del stderr_lines[:-50]
+
+    import threading
+    threading.Thread(target=read_stderr, daemon=True).start()
+
+    session_id = meta.get("sessionId")
+    cost = meta.get("costUsd") or 0.0
+    for raw in process.stdout:
+        events.write(raw if raw.endswith(b"\n") else raw + b"\n")
+        try:
+            message = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(message, dict):
+            if message.get("session_id"):
+                session_id = message["session_id"]
+            if message.get("type") == "result" and isinstance(message.get("total_cost_usd"), (int, float)):
+                cost += message["total_cost_usd"]
+    code = process.wait()
+    if code != 0 and stderr_lines:
+        note("error", "".join(stderr_lines).strip()[-4000:])
+
+    meta = read_json(meta_path, meta)
+    meta["sessionId"] = session_id
+    meta["costUsd"] = cost
+    write_json(meta_path, meta)
+    stopped = meta.get("status") == "stopped"
+    finish(meta_path, "stopped" if stopped else ("done" if code == 0 else "failed"), code)
+
+
+def finish(meta_path, status, code):
+    meta = read_json(meta_path, {})
+    meta["status"] = status
+    meta["exitCode"] = code
+    meta["updated"] = time.time()
+    meta.pop("pid", None)
+    meta.pop("claudePid", None)
+    write_json(meta_path, meta)
+
+
+def pending_approvals(directory):
+    folder = os.path.join(directory, "approvals")
+    result = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return result
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        req_id = name[:-5]
+        if os.path.exists(os.path.join(folder, req_id + ".answer")):
+            continue
+        request = read_json(os.path.join(folder, name))
+        if request:
+            result.append(request)
+    return result
+
+
+def summary(meta, directory):
+    approvals = pending_approvals(directory)
+    status = current_status(meta)
+    if status == "running" and approvals:
+        status = "waiting"
+    return {
+        "id": meta["id"], "title": meta.get("title"), "cwd": meta.get("cwd"), "mode": meta.get("mode"),
+        "browser": meta.get("browser"), "status": status, "created": meta.get("created"),
+        "updated": meta.get("updated"), "sessionId": meta.get("sessionId"), "costUsd": meta.get("costUsd"),
+        "exitCode": meta.get("exitCode"), "approvals": approvals,
+    }
+
+
+def cmd_poll(task_id, offset):
+    directory = task_dir(task_id)
+    meta = read_json(os.path.join(directory, "meta.json"))
+    if meta is None:
+        fail("no such task")
+    try:
+        offset = max(0, int(offset))
+    except ValueError:
+        fail("bad offset")
+    with open(os.path.join(directory, "events.jsonl"), "rb") as f:
+        f.seek(offset)
+        data = f.read(POLL_CHUNK)
+    # Only hand back whole lines; the rest arrives on the next poll.
+    cut = data.rfind(b"\n")
+    data = data[:cut + 1] if cut >= 0 else b""
+    result = summary(meta, directory)
+    result["offset"] = offset + len(data)
+    result["more"] = len(data) == POLL_CHUNK or (cut < 0 and len(data) > 0)
+    result["events"] = data.decode("utf-8", "replace")
+    out(result)
+
+
+def cmd_answer(task_id, req_id, arg):
+    directory = task_dir(task_id)
+    req_id = safe_id(req_id)
+    answer = decode_arg(arg)
+    path = os.path.join(directory, "approvals", req_id + ".answer")
+    if not os.path.exists(os.path.join(directory, "approvals", req_id + ".json")):
+        fail("no such request")
+    write_json(path, {"allow": bool(answer.get("allow")), "message": answer.get("message") or ""})
+    out({"ok": True})
+
+
+def cmd_stop(task_id):
+    directory = task_dir(task_id)
+    meta_path = os.path.join(directory, "meta.json")
+    meta = read_json(meta_path)
+    if meta is None:
+        fail("no such task")
+    meta["status"] = "stopped"
+    write_json(meta_path, meta)
+    pid = meta.get("claudePid")
+    if pid_alive(pid):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    elif pid_alive(meta.get("pid")):
+        # Stopped before claude started.
+        os.kill(meta["pid"], signal.SIGTERM)
+    out({"ok": True})
+
+
+def cmd_list():
+    result = []
+    try:
+        names = os.listdir(TASKS)
+    except OSError:
+        names = []
+    for name in names:
+        directory = os.path.join(TASKS, name)
+        meta = read_json(os.path.join(directory, "meta.json"))
+        if meta:
+            item = summary(meta, directory)
+            item.pop("approvals")
+            item["waiting"] = item["status"] == "waiting"
+            result.append(item)
+    result.sort(key=lambda m: m.get("updated") or m.get("created") or 0, reverse=True)
+    out(result)
+
+
+def cmd_delete(task_id):
+    directory = task_dir(task_id)
+    meta = read_json(os.path.join(directory, "meta.json"))
+    if meta and current_status(meta) in ("running", "waiting"):
+        fail("stop the task first")
+    shutil.rmtree(directory, ignore_errors=True)
+    out({"ok": True})
+
+
+def cmd_ls(arg):
+    path = os.path.expanduser(decode_arg(arg).get("path") or "~")
+    path = os.path.abspath(path)
+    try:
+        entries = sorted(e.name for e in os.scandir(path) if e.is_dir() and not e.name.startswith("."))
+    except OSError as error:
+        fail(str(error))
+    out({"path": path, "parent": os.path.dirname(path), "dirs": entries[:500],
+         "git": os.path.isdir(os.path.join(path, ".git"))})
+
+
+def cmd_file(task_id, name):
+    directory = os.path.join(task_dir(task_id), "files")
+    path = os.path.realpath(os.path.join(directory, name))
+    if not path.startswith(os.path.realpath(directory) + os.sep) or not os.path.isfile(path):
+        fail("no such file")
+    if os.path.getsize(path) > 8 * 1024 * 1024:
+        fail("file too large")
+    with open(path, "rb") as f:
+        out({"name": name, "data": base64.b64encode(f.read()).decode()})
+
+
+def main():
+    args = sys.argv[1:]
+    os.makedirs(TASKS, exist_ok=True)
+    os.chmod(ROOT, 0o700)
+    commands = {
+        ("version", 0): cmd_version, ("start", 1): cmd_start, ("follow", 1): cmd_follow,
+        ("_supervise", 1): cmd_supervise, ("poll", 2): cmd_poll, ("answer", 3): cmd_answer,
+        ("stop", 1): cmd_stop, ("list", 0): cmd_list, ("delete", 1): cmd_delete,
+        ("ls", 1): cmd_ls, ("file", 2): cmd_file,
+    }
+    if not args or (args[0], len(args) - 1) not in commands:
+        fail("usage: cocode-run version|start|follow|poll|answer|stop|list|delete|ls|file", 2)
+    commands[(args[0], len(args) - 1)](*args[1:])
+
+
+if __name__ == "__main__":
+    main()

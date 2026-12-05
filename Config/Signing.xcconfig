@@ -1,0 +1,5 @@
+// Bundle ID and team. Change the bundle ID if you fork; it must be unique.
+// Free Apple IDs work (Sideloadly re-signs the IPA with your own ID anyway).
+
+DEVELOPMENT_TEAM =
+COCODE_BUNDLE_ID = com.hornetchan.cocode

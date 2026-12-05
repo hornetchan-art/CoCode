@@ -1,0 +1,143 @@
+import Foundation
+
+/// Turns Claude Code's stream-json output (plus cocode-run's own notes) into
+/// rows for the task screen. Feed it lines as they arrive.
+struct TaskTranscript {
+    struct ToolCall: Hashable {
+        var id: String
+        var name: String
+        var input: JSONValue
+        var result: String?
+        var isError = false
+        /// Base64 images in the tool result (browser screenshots).
+        var images: [String] = []
+    }
+
+    enum Row: Hashable {
+        case prompt(String)
+        case text(String)
+        case thinking(String)
+        case tool(ToolCall)
+        case result(success: Bool, text: String?, costUsd: Double?, seconds: Double?)
+        case info(String)
+        case error(String)
+    }
+
+    private(set) var rows: [Row] = []
+    private var toolIndex: [String: Int] = [:]
+    /// The newest screenshot, for the task header.
+    private(set) var latestImage: String?
+
+    mutating func ingest(_ text: String) {
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let data = line.data(using: .utf8), let event = try? JSONValue.decode(data) else { continue }
+            ingest(event)
+        }
+    }
+
+    mutating func ingest(_ event: JSONValue) {
+        switch event["type"]?.stringValue {
+        case "cocode":
+            let text = event["text"]?.stringValue ?? ""
+            switch event["subtype"]?.stringValue {
+            case "prompt": rows.append(.prompt(text))
+            case "error": rows.append(.error(text))
+            default: rows.append(.info(text))
+            }
+        case "system":
+            if event["subtype"]?.stringValue == "init" {
+                let model = event["model"]?.stringValue ?? ""
+                let mcp = (event["mcp_servers"]?.arrayValue ?? []).compactMap { server -> String? in
+                    guard let name = server["name"]?.stringValue, let status = server["status"]?.stringValue,
+                          status != "connected" else { return nil }
+                    return "\(name): \(status)"
+                }
+                var info = L.t("开始 · \(model)", "Started · \(model)")
+                if !mcp.isEmpty { info += " · " + mcp.joined(separator: ", ") }
+                rows.append(.info(info))
+            }
+        case "assistant":
+            for block in event["message"]?["content"]?.arrayValue ?? [] {
+                switch block["type"]?.stringValue {
+                case "text":
+                    if let text = block["text"]?.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        rows.append(.text(text))
+                    }
+                case "thinking":
+                    if let text = block["thinking"]?.stringValue, !text.isEmpty { rows.append(.thinking(text)) }
+                case "tool_use":
+                    let id = block["id"]?.stringValue ?? UUID().uuidString
+                    let call = ToolCall(id: id, name: block["name"]?.stringValue ?? "?", input: block["input"] ?? .null)
+                    toolIndex[id] = rows.count
+                    rows.append(.tool(call))
+                default:
+                    break
+                }
+            }
+        case "user":
+            for block in event["message"]?["content"]?.arrayValue ?? [] where block["type"]?.stringValue == "tool_result" {
+                guard let id = block["tool_use_id"]?.stringValue, let index = toolIndex[id],
+                      case var .tool(call) = rows[index] else { continue }
+                let (text, images) = Self.flatten(block["content"])
+                call.result = text
+                call.isError = block["is_error"] == .bool(true)
+                call.images = images
+                if let last = images.last { latestImage = last }
+                rows[index] = .tool(call)
+            }
+        case "result":
+            let success = event["subtype"]?.stringValue == "success" && event["is_error"] != .bool(true)
+            let cost: Double? = { if case let .number(v)? = event["total_cost_usd"] { return v }; return nil }()
+            let seconds: Double? = { if case let .number(v)? = event["duration_ms"] { return v / 1000 }; return nil }()
+            var text = event["result"]?.stringValue
+            if !success, text == nil {
+                text = (event["errors"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: "\n")
+            }
+            rows.append(.result(success: success, text: text, costUsd: cost, seconds: seconds))
+        default:
+            break
+        }
+    }
+
+    /// Tool results are a string or a list of text/image blocks.
+    static func flatten(_ content: JSONValue?) -> (String, [String]) {
+        guard let content else { return ("", []) }
+        if let text = content.stringValue { return (text, []) }
+        var texts: [String] = []
+        var images: [String] = []
+        for item in content.arrayValue ?? [] {
+            switch item["type"]?.stringValue {
+            case "text": if let t = item["text"]?.stringValue { texts.append(t) }
+            case "image": if let d = item["source"]?["data"]?.stringValue { images.append(d) }
+            default: break
+            }
+        }
+        return (texts.joined(separator: "\n"), images)
+    }
+
+    /// One line describing a tool call, for the collapsed row.
+    static func summary(name: String, input: JSONValue) -> String {
+        func s(_ key: String) -> String? { input[key]?.stringValue }
+        let short = name.replacingOccurrences(of: "mcp__playwright__browser_", with: "browser ")
+            .replacingOccurrences(of: "mcp__", with: "")
+        switch name {
+        case "Bash": return "$ " + (s("command") ?? "")
+        case "Read", "Write", "Edit", "MultiEdit", "NotebookEdit":
+            return "\(name) " + (s("file_path") ?? s("notebook_path") ?? "")
+        case "Glob", "Grep": return "\(name) " + (s("pattern") ?? "")
+        case "WebFetch": return "WebFetch " + (s("url") ?? "")
+        case "WebSearch": return "WebSearch " + (s("query") ?? "")
+        case "TodoWrite": return L.t("更新待办清单", "Update todo list")
+        case "Task", "Agent": return "\(name) " + (s("description") ?? "")
+        case "mcp__playwright__browser_navigate": return "\(short) " + (s("url") ?? "")
+        case "mcp__playwright__browser_click", "mcp__playwright__browser_hover":
+            return "\(short) " + (s("element") ?? s("ref") ?? "")
+        case "mcp__playwright__browser_type", "mcp__playwright__browser_fill_form":
+            return "\(short) " + (s("element") ?? "")
+        default:
+            guard let data = try? input.encoded(), var text = String(data: data, encoding: .utf8) else { return short }
+            if text.count > 120 { text = String(text.prefix(120)) + "…" }
+            return "\(short) \(text)"
+        }
+    }
+}

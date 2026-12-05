@@ -1,0 +1,216 @@
+import SwiftUI
+
+/// Claude Code tasks on the current VPS.
+struct TasksView: View {
+    @EnvironmentObject private var tasks: TaskCenter
+    @State private var showingNew = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    header
+                    if tasks.currentServer == nil {
+                        Card {
+                            Text(L.t("还没有服务器。到“设置 → 服务器”添加你的 VPS。", "No server yet. Add your VPS in Settings → Servers."))
+                                .font(Theme.text(14.5)).foregroundStyle(Theme.haze)
+                        }
+                    } else if tasks.tasks.isEmpty && !tasks.refreshing {
+                        Text(L.t("还没有任务。点“新任务”让 Claude Code 在服务器上干活，你关掉 App 它也会继续。",
+                                 "No tasks yet. Tap New task to put Claude Code to work on the server; it keeps going after you close the app."))
+                            .font(Theme.text(14.5)).foregroundStyle(Theme.haze)
+                    }
+                    if let error = tasks.lastError {
+                        Text(error).font(Theme.text(13)).foregroundStyle(Theme.pink).fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(tasks.tasks) { task in
+                        NavigationLink(value: task.id) { TaskRow(task: task) }.buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 28)
+            }
+            .refreshable { await tasks.refresh() }
+            .pageStyle()
+            .navigationDestination(for: String.self) { id in TaskDetailView(id: id, center: tasks) }
+            .sheet(isPresented: $showingNew) { NewTaskSheet() }
+            .task { await tasks.refresh() }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(L.t("任务", "Tasks")).font(Theme.display(34)).kerning(-0.6)
+                Spacer()
+                Button(L.t("新任务", "New task")) { showingNew = true }
+                    .buttonStyle(PillButtonStyle(filled: true))
+                    .disabled(tasks.currentServer == nil)
+            }
+            if tasks.servers.count > 1 {
+                Picker(L.t("服务器", "Server"), selection: $tasks.currentServerID) {
+                    ForEach(tasks.servers) { Text($0.label).tag(Optional($0.id)) }
+                }
+                .pickerStyle(.menu)
+            } else if let server = tasks.currentServer {
+                HStack(spacing: 6) {
+                    StatusDot(color: tasks.lastError == nil ? Theme.ink : Theme.pink, busy: tasks.refreshing)
+                    Text(server.label).font(Theme.text(13)).foregroundStyle(Theme.haze)
+                }
+            }
+        }
+        .padding(.top, 12)
+    }
+}
+
+struct TaskRow: View {
+    let task: TaskSummary
+
+    var body: some View {
+        Card {
+            HStack(alignment: .firstTextBaseline) {
+                Text(task.title ?? task.id).font(Theme.display(16)).lineLimit(2)
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    StatusDot(color: color, busy: task.isActive)
+                    Text(task.statusText).font(Theme.text(12.5))
+                }
+                .foregroundStyle(task.status == "waiting" ? Theme.yellow : Theme.haze)
+            }
+            HStack(spacing: 6) {
+                Text(task.cwd ?? "")
+                if let mode = task.mode.flatMap(TaskMode.init(rawValue:)) { Text("· " + mode.title) }
+                if let browser = task.browser.flatMap(TaskBrowser.init(rawValue:)), browser != .none { Text("· " + browser.title) }
+                if let cost = task.costUsd, cost > 0 { Text(String(format: "· $%.2f", cost)) }
+            }
+            .font(Theme.text(12.5))
+            .foregroundStyle(Theme.haze)
+            .lineLimit(1)
+            if let date = task.updatedDate {
+                Text(date, style: .relative).font(Theme.text(12)).foregroundStyle(Theme.haze)
+            }
+        }
+    }
+
+    private var color: Color {
+        switch task.status {
+        case "waiting": return Theme.yellow
+        case "failed": return Theme.pink
+        case "done": return Theme.ink
+        default: return Theme.haze
+        }
+    }
+}
+
+/// Start a Claude Code task: folder, what to do, how much it may do alone.
+struct NewTaskSheet: View {
+    @EnvironmentObject private var tasks: TaskCenter
+    @Environment(\.dismiss) private var dismiss
+    @State private var folder = "~"
+    @State private var prompt = ""
+    @State private var mode: TaskMode = .ask
+    @State private var browser: TaskBrowser = .none
+    @State private var starting = false
+    @State private var error: String?
+    @State private var listing: FolderListing?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    section(L.t("在哪个目录", "Folder")) {
+                        TextField("~/project", text: $folder)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .font(Theme.mono(14)).fieldStyle()
+                        let recent = tasks.currentServer?.recentFolders ?? []
+                        if !recent.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack { ForEach(recent, id: \.self) { f in Button(f) { folder = f }.buttonStyle(PillButtonStyle(filled: f == folder)) } }
+                            }
+                        }
+                        folderBrowser
+                    }
+                    section(L.t("要做什么", "What to do")) {
+                        TextField(L.t("比如：修好登录页的报错，跑一遍测试，提交到新分支并推送", "e.g. Fix the login page error, run the tests, commit to a new branch and push"),
+                                  text: $prompt, axis: .vertical)
+                            .lineLimit(4 ... 12).fieldStyle()
+                    }
+                    section(L.t("权限", "Permissions")) {
+                        HStack { ForEach(TaskMode.allCases) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) } }
+                        Text(mode.hint).font(Theme.text(12.5)).foregroundStyle(mode == .auto ? Theme.orange : Theme.haze)
+                    }
+                    section(L.t("浏览器", "Browser")) {
+                        HStack { ForEach(TaskBrowser.allCases) { b in Button(b.title) { browser = b }.buttonStyle(PillButtonStyle(filled: browser == b)) } }
+                        if browser == .mac {
+                            Text(L.t("需要 Mac 上开着桥接脚本，见“设置 → 用我的 Mac 浏览器”。", "Needs the bridge running on your Mac; see Settings → Use my Mac's browser."))
+                                .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                        }
+                    }
+                    if let error { Text(error).font(Theme.text(13)).foregroundStyle(Theme.pink) }
+                }
+                .padding(20)
+            }
+            .pageStyle()
+            .navigationTitle(L.t("新任务", "New task"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L.t("取消", "Cancel")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(starting ? L.t("启动中", "Starting") : L.t("开始", "Start")) { Task { await start() } }
+                        .disabled(starting || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .onAppear { folder = tasks.currentServer?.recentFolders.first ?? "~" }
+        }
+    }
+
+    @ViewBuilder
+    private var folderBrowser: some View {
+        if let listing {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Button { Task { await browse(listing.parent) } } label: { Image(systemName: "arrow.up") }
+                    Text(listing.path + (listing.git ? "  (git)" : "")).font(Theme.mono(12)).foregroundStyle(Theme.haze).lineLimit(1)
+                }
+                ForEach(listing.dirs.prefix(40), id: \.self) { dir in
+                    Button {
+                        let path = (listing.path as NSString).appendingPathComponent(dir)
+                        folder = path
+                        Task { await browse(path) }
+                    } label: {
+                        Label(dir, systemImage: "folder").font(Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.wash))
+        } else {
+            Button(L.t("浏览服务器上的目录", "Browse folders on the server")) { Task { await browse(folder) } }
+                .buttonStyle(PillButtonStyle())
+        }
+    }
+
+    private func browse(_ path: String) async {
+        do { listing = try await tasks.folders(at: path) } catch { self.error = error.localizedDescription }
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(Theme.display(15))
+            content()
+        }
+    }
+
+    private func start() async {
+        starting = true
+        defer { starting = false }
+        do {
+            try await tasks.start(folder: folder.trimmingCharacters(in: .whitespaces), prompt: prompt, mode: mode, browser: browser)
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}

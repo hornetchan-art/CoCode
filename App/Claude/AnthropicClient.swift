@@ -1,0 +1,104 @@
+import Foundation
+
+enum AnthropicError: LocalizedError {
+    case noKey
+    case http(Int, String)
+    case api(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noKey: return L.t("先在设置里填 Anthropic API Key。", "Add your Anthropic API key in Settings first.")
+        case let .http(code, body):
+            if code == 401 { return L.t("API Key 无效（401）。", "The API key was rejected (401).") }
+            if code == 429 { return L.t("请求太频繁或额度用完了（429）。", "Rate limited or out of credit (429).") }
+            return "HTTP \(code): \(body.prefix(400))"
+        case let .api(message): return message
+        }
+    }
+}
+
+/// Minimal Anthropic Messages API client: model list and streaming messages.
+struct AnthropicClient {
+    static let keyAccount = "anthropic-api-key"
+    static let baseURLKey = "anthropicBaseURL"
+
+    let apiKey: String
+    /// Defaults to api.anthropic.com; can point at a compatible proxy.
+    let baseURL: URL
+
+    init?() {
+        guard let key = Keychain.string(for: Self.keyAccount) else { return nil }
+        apiKey = key
+        let custom = UserDefaults.standard.string(forKey: Self.baseURLKey).flatMap { URL(string: $0) }
+        baseURL = custom ?? URL(string: "https://api.anthropic.com")!
+    }
+
+    private func request(_ path: String, method: String = "GET", body: Data? = nil) -> URLRequest {
+        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        request.httpMethod = method
+        request.httpBody = body
+        request.timeoutInterval = 300
+        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        return request
+    }
+
+    struct Model: Decodable, Hashable, Identifiable {
+        var id: String
+        var display_name: String?
+        var name: String { display_name ?? id }
+    }
+
+    /// Newest models first, as the API returns them.
+    func models() async throws -> [Model] {
+        struct Page: Decodable { var data: [Model] }
+        let (data, response) = try await URLSession.shared.data(for: request("v1/models?limit=100"))
+        try Self.check(response, data)
+        return try JSONDecoder().decode(Page.self, from: data).data
+    }
+
+    /// Streams one assistant turn. `onText` gets text as it arrives.
+    func stream(model: String, system: String, messages: [JSONValue], tools: [JSONValue],
+                maxTokens: Int = 8192, onText: @escaping @MainActor (Int, String) -> Void) async throws -> MessageStream
+    {
+        var body: [String: JSONValue] = [
+            "model": .string(model),
+            "max_tokens": .int(maxTokens),
+            "system": .string(system),
+            "messages": .array(messages),
+            "stream": .bool(true),
+        ]
+        if !tools.isEmpty { body["tools"] = .array(tools) }
+        let request = request("v1/messages", method: "POST", body: try JSONValue.object(body).encoded())
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            var text = ""
+            for try await line in bytes.lines { text += line; if text.count > 4000 { break } }
+            throw AnthropicError.http(http.statusCode, Self.errorMessage(text))
+        }
+        var parser = SSEParser()
+        var message = MessageStream()
+        // bytes.lines drops empty lines, which separate SSE events; rebuild them.
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            for payload in parser.feed(line + "\n" + (line.isEmpty ? "" : "\n")) {
+                if case let .text(index, delta) = message.handle(payload) {
+                    await onText(index, delta)
+                }
+            }
+        }
+        if let error = message.error { throw AnthropicError.api(error) }
+        return message
+    }
+
+    private static func check(_ response: URLResponse, _ data: Data) throws {
+        guard let http = response as? HTTPURLResponse, http.statusCode != 200 else { return }
+        throw AnthropicError.http(http.statusCode, errorMessage(String(decoding: data, as: UTF8.self)))
+    }
+
+    private static func errorMessage(_ body: String) -> String {
+        (try? JSONValue.decode(Data(body.utf8)))?["error"]?["message"]?.stringValue ?? body
+    }
+}

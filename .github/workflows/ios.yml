@@ -1,0 +1,78 @@
+# Builds CoCode on a GitHub-hosted Mac and uploads an unsigned IPA.
+# Install it with Sideloadly and a free Apple ID; it needs no special
+# entitlements, so everything works except push notifications.
+name: iOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check server scripts
+        run: |
+          python3 -m py_compile server/cocode-run server/cocode-approve
+          bash -n server/install.sh
+          bash -n mac/cocode-mac-bridge.sh
+
+  build:
+    # Xcode 26 / iOS 26 SDK.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode
+        run: xcodebuild -version
+
+      - name: Cache Swift packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/SourcePackages
+          key: spm-${{ hashFiles('project.yml') }}
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          command -v xcbeautify >/dev/null || brew install xcbeautify
+          xcodegen
+
+      - name: Compile (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project CoCode.xcodeproj \
+            -scheme CoCode \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            | xcbeautify --renderer github-actions
+
+      - name: Package IPA
+        run: |
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/CoCode.app"
+          STAGE="$RUNNER_TEMP/ipa"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/Payload"
+          cp -R "$APP" "$STAGE/Payload/"
+          (cd "$STAGE" && zip -qry "$RUNNER_TEMP/CoCode.ipa" Payload)
+          ls -lh "$RUNNER_TEMP/CoCode.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CoCode-${{ github.run_number }}
+          path: ${{ runner.temp }}/CoCode.ipa
+          retention-days: 30
+          compression-level: 0

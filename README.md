@@ -1,0 +1,84 @@
+# CoCode
+
+An iPhone app for chatting with Claude and getting work done, in the look of [VISION-Ping](https://github.com/hornetchan-art/VISION-Ping) and [Vpin](https://github.com/hornetchan-art/Vpin):
+
+- **Chat** like OpenCat: the Anthropic Messages API with your own key, streaming, Markdown and code blocks, images, model picker.
+- **In-app browser** that the chat can drive: open pages, read them, click, type, scroll, take screenshots. You watch it happen and approve risky steps.
+- **Claude Code on your VPS over SSH**: start a task in a folder on the server, watch it live, approve its tool calls from the phone, follow up in the same session. It keeps running when you close the app.
+- **Browsers for VPS tasks**: a headless Chrome on the VPS (Playwright MCP), or Chrome on your own Mac through an SSH tunnel.
+
+Simplified Chinese UI for `zh-*` system languages, English otherwise.
+
+## How it fits together
+
+```
+iPhone (CoCode)
+ ├─ Chat ──────────────► api.anthropic.com (your API key, from the phone)
+ │   └─ browser_* tools ► in-app WKWebView
+ │   └─ vps_* tools ─────┐
+ └─ Tasks ── SSH ────────┴► VPS: ~/.cocode/bin/cocode-run
+                               └─ claude -p --output-format stream-json
+                                   ├─ cocode-approve (MCP) ◄── approvals from the phone
+                                   └─ Playwright MCP ─► headless Chrome on the VPS
+                                                     └► Chrome on your Mac (ssh -R tunnel)
+```
+
+The app runs `cocode-run` over SSH. Each task gets a folder in `~/.cocode/tasks/<id>/` with Claude Code's output (`events.jsonl`), so the app can disconnect and catch up later. Everything you type travels as base64 JSON, so the remote shell never interprets it.
+
+When a task asks first, Claude Code calls the `cocode-approve` MCP tool. It writes the request to the task folder and waits until the phone writes an answer.
+
+## Set up the VPS
+
+Use a regular user, not root. Claude Code refuses the "Allow all" mode as root.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/install.sh | bash
+claude        # sign in once (Claude subscription), or:
+echo 'ANTHROPIC_API_KEY=sk-ant-...' >> ~/.cocode/env
+```
+
+The installer adds Claude Code, the CoCode scripts, and, for the VPS browser, Node.js and Chrome. Those last two need sudo. The app's server settings also have an "Install on server" button that runs the same command.
+
+Then in the app go to Settings, copy the phone's SSH public key, and add it on the VPS:
+
+```sh
+echo 'ssh-ed25519 AAAA... cocode' >> ~/.ssh/authorized_keys
+```
+
+Add the server in Settings and tap **Test connection**. The first connection remembers the server's host key, and later connections must present the same key.
+
+## Use Chrome on your Mac
+
+```sh
+bash mac/cocode-mac-bridge.sh user@your-vps
+```
+
+This opens Chrome with a separate "CoCode" profile and forwards its DevTools port to `127.0.0.1:9333` on the VPS. Chrome doesn't allow remote control of your everyday profile, so sign in to the sites you need in this window once. Then pick **My Mac** as a task's browser. Anyone who can run programs on the VPS can control that Chrome window, so only do this with a VPS that is yours alone.
+
+## Install on iPhone
+
+Every push builds an unsigned `CoCode.ipa` (Actions → a run → Artifacts). Install it with [Sideloadly](https://sideloadly.io) and a free Apple ID: turn on Developer Mode, trust your Apple ID under Settings → General → VPN & Device Management, and reinstall every 7 days. CoCode needs no special entitlements, so everything works with a free account except push notifications.
+
+To build locally: `brew install xcodegen && xcodegen && open CoCode.xcodeproj`.
+
+## Safety
+
+- The API key, server passwords and the SSH private key are stored in the iOS Keychain on this device only.
+- The in-app browser never types into password or payment fields. Submit-like clicks, sensitive fields and pressing Enter need your OK by default (Settings → Confirm browser actions).
+- VPS tasks have four permission levels. **Plan only** reads. **Ask first** asks before edits and commands. **Edit files** asks only before commands. **Allow all** never asks.
+
+## Layout
+
+| Path | What it is |
+|------|------------|
+| `App/Chat/` | Conversations, tool definitions, the tool loop |
+| `App/Browser/` | In-app browser and the page script the tools use |
+| `App/SSH/` | SSH session (Citadel), host-key check, `cocode-run` client |
+| `App/Tasks/` | Task list, live transcript, approvals |
+| `App/Claude/` | Messages API client and stream parser |
+| `server/` | `cocode-run`, `cocode-approve`, `install.sh` (Python 3 standard library) |
+| `mac/` | Mac Chrome bridge |
+
+## License
+
+MIT, see [LICENSE](LICENSE). Uses [Citadel](https://github.com/orlandos-nl/Citadel) (MIT), SwiftNIO and swift-crypto (Apache 2.0), and [Playwright MCP](https://github.com/microsoft/playwright-mcp) (Apache 2.0) on the server. Claude Code is installed from Anthropic and governed by Anthropic's terms. CoCode is not affiliated with Anthropic, OpenCat or Meta.

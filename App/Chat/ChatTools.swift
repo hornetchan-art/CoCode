@@ -1,0 +1,191 @@
+import Foundation
+
+/// When the chat must ask before acting in the in-app browser.
+enum BrowserConfirm: String, CaseIterable, Identifiable {
+    /// Every click and every typed text.
+    case every
+    /// Submit-like buttons, sensitive fields, and pressing Enter (default).
+    case risky
+    case never
+
+    var id: String { rawValue }
+    static let key = "browserConfirm"
+
+    static var current: BrowserConfirm {
+        BrowserConfirm(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .risky
+    }
+
+    var title: String {
+        switch self {
+        case .every: return L.t("每一步都问", "Every step")
+        case .risky: return L.t("只问提交和敏感操作", "Submits and sensitive fields")
+        case .never: return L.t("不问", "Never")
+        }
+    }
+}
+
+/// A question shown in the chat: may the assistant do this?
+struct ApprovalPrompt: Identifiable {
+    let id = UUID()
+    let title: String
+    let detail: String
+    let warning: String?
+}
+
+/// Runs the chat model's tool calls against the in-app browser and the VPS.
+@MainActor
+struct ChatTools {
+    let browser: BrowserController
+    let tasks: TaskCenter
+    /// Asks the user; returns true to go ahead.
+    let ask: (ApprovalPrompt) async -> Bool
+
+    /// Returns the tool_result content (a string or blocks) and whether it's an error.
+    func run(name: String, input: JSONValue) async -> (JSONValue, Bool) {
+        do {
+            switch name {
+            case "browser_open":
+                let url = input["url"]?.stringValue ?? ""
+                browser.activity = L.t("打开 \(url)", "Opening \(url)")
+                defer { browser.activity = nil }
+                browser.open(url)
+                await browser.settle(timeout: 15)
+                return (.string(try await pageSummary()), false)
+
+            case "browser_read":
+                return (.string(try await pageSummary()), false)
+
+            case "browser_click":
+                let index = input["index"]?.intValue ?? -1
+                let element = try await describe(index)
+                if needsApproval(element: element, typing: false, submit: false) {
+                    guard await ask(ApprovalPrompt(title: L.t("点击", "Click"), detail: element?.label ?? "#\(index)",
+                                                   warning: element?.warning)) else { return declined() }
+                }
+                browser.activity = L.t("点击 \(element?.label ?? "#\(index)")", "Clicking \(element?.label ?? "#\(index)")")
+                defer { browser.activity = nil }
+                let result = try await browser.run(PageScript.click, ["index": index])
+                if let error = (result as? [String: Any])?["error"] as? String { return (.string(error), true) }
+                await browser.settle()
+                return (.string(try await pageSummary()), false)
+
+            case "browser_type":
+                let index = input["index"]?.intValue ?? -1
+                let text = input["text"]?.stringValue ?? ""
+                let submit = input["submit"] == .bool(true)
+                let element = try await describe(index)
+                if element?.sensitive == true {
+                    return (.string("That field looks like a password or payment field. Ask the user to fill it in themselves in the Browser tab."), true)
+                }
+                if needsApproval(element: element, typing: true, submit: submit) {
+                    let what = L.t("在“\(element?.label ?? "#\(index)")”输入：\(text)", "Type into “\(element?.label ?? "#\(index)")”: \(text)")
+                    guard await ask(ApprovalPrompt(title: submit ? L.t("输入并提交", "Type and submit") : L.t("输入", "Type"),
+                                                   detail: what, warning: element?.warning)) else { return declined() }
+                }
+                browser.activity = L.t("输入中", "Typing")
+                defer { browser.activity = nil }
+                let result = try await browser.run(PageScript.type, ["index": index, "text": text, "submit": submit])
+                if let error = (result as? [String: Any])?["error"] as? String { return (.string(error), true) }
+                if submit { await browser.settle() }
+                return (.string(try await pageSummary()), false)
+
+            case "browser_scroll":
+                let direction = input["direction"]?.stringValue ?? "down"
+                _ = try await browser.run(PageScript.scroll, ["direction": direction])
+                return (.string(try await pageSummary()), false)
+
+            case "browser_back":
+                browser.goBack()
+                await browser.settle()
+                return (.string(try await pageSummary()), false)
+
+            case "browser_screenshot":
+                guard let jpeg = await browser.screenshot() else {
+                    return (.string("Open the Browser tab once so the page has a size, then try again."), true)
+                }
+                return (.array([["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": .string(jpeg)]]]), false)
+
+            case "vps_list_folders":
+                let listing = try await tasks.folders(at: input["path"]?.stringValue ?? "~")
+                let text = "\(listing.path)\(listing.git ? " (git repository)" : "")\n" + listing.dirs.map { "  \($0)/" }.joined(separator: "\n")
+                return (.string(text), false)
+
+            case "vps_start_task":
+                let folder = input["folder"]?.stringValue ?? "~"
+                let prompt = input["prompt"]?.stringValue ?? ""
+                let mode = TaskMode(rawValue: input["mode"]?.stringValue ?? "") ?? .ask
+                let browserChoice = TaskBrowser(rawValue: input["browser"]?.stringValue ?? "") ?? .none
+                let detail = "\(folder) · \(mode.title) · \(browserChoice.title)\n\n\(prompt)"
+                guard await ask(ApprovalPrompt(title: L.t("在 VPS 上开始任务", "Start a VPS task"), detail: detail,
+                                               warning: mode == .auto ? mode.hint : nil)) else { return declined() }
+                let id = try await tasks.start(folder: folder, prompt: prompt, mode: mode, browser: browserChoice)
+                return (.string("Started task \(id). It runs on the VPS; check it with vps_task_status."), false)
+
+            case "vps_task_status":
+                return (.string(try await tasks.statusReport(id: input["task_id"]?.stringValue ?? "")), false)
+
+            default:
+                return (.string("Unknown tool \(name)"), true)
+            }
+        } catch {
+            return (.string(error.localizedDescription), true)
+        }
+    }
+
+    private func declined() -> (JSONValue, Bool) {
+        (.string("The user declined this step. Don't retry it; ask them how to proceed."), true)
+    }
+
+    private struct Element {
+        var label: String
+        var sensitive: Bool
+        var submits: Bool
+        var warning: String? {
+            if sensitive { return L.t("这是密码或支付相关的输入框。", "This looks like a password or payment field.") }
+            if submits { return L.t("这可能会提交、付款、发送或删除。", "This may submit, pay, send or delete something.") }
+            return nil
+        }
+    }
+
+    private func describe(_ index: Int) async throws -> Element? {
+        guard let info = try await browser.run(PageScript.describe, ["index": index]) as? [String: Any] else { return nil }
+        let label = (info["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "\(info["tag"] as? String ?? "") #\(index)"
+        return Element(label: label, sensitive: info["sensitive"] as? Bool ?? false, submits: info["submits"] as? Bool ?? false)
+    }
+
+    private func needsApproval(element: Element?, typing: Bool, submit: Bool) -> Bool {
+        switch BrowserConfirm.current {
+        case .every: return true
+        case .never: return false
+        case .risky: return submit || element?.submits == true || element?.sensitive == true
+        }
+    }
+
+    /// The page read result as compact text for the model.
+    private func pageSummary() async throws -> String {
+        guard let page = try await browser.run(PageScript.read, ["maxElements": 150, "maxText": 6000]) as? [String: Any] else {
+            return "The browser has no page open."
+        }
+        var lines = ["URL: \(page["url"] as? String ?? "")", "Title: \(page["title"] as? String ?? "")"]
+        if let y = page["scrollY"] as? Int, let height = page["pageHeight"] as? Int, let viewport = page["viewport"] as? Int {
+            lines.append("Scroll: \(y) of \(max(0, height - viewport))")
+        }
+        lines.append("Elements:")
+        for item in page["elements"] as? [[String: Any]] ?? [] {
+            var parts = ["[\(item["i"] ?? "?")]", item["tag"] as? String ?? ""]
+            if let type = item["type"] as? String, !type.isEmpty { parts.append(type) }
+            if let label = item["label"] as? String, !label.isEmpty { parts.append("\"\(label)\"") }
+            if let href = item["href"] as? String, !href.isEmpty { parts.append("→ \(href)") }
+            if let value = item["value"] as? String, !value.isEmpty { parts.append("value=\"\(value)\"") }
+            if let checked = item["checked"] as? Bool { parts.append(checked ? "checked" : "unchecked") }
+            if let options = item["options"] as? [String] { parts.append("options: " + options.joined(separator: " | ")) }
+            if item["sensitive"] as? Bool == true { parts.append("(sensitive)") }
+            if item["submits"] as? Bool == true { parts.append("(submits)") }
+            if item["offscreen"] as? Bool == true { parts.append("(offscreen)") }
+            lines.append(parts.joined(separator: " "))
+        }
+        lines.append("Text:")
+        lines.append(page["text"] as? String ?? "")
+        return lines.joined(separator: "\n")
+    }
+}
