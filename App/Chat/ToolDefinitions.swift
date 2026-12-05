@@ -93,7 +93,7 @@ enum ToolDefinitions {
     }
 
     static func systemPrompt(hasVPS: Bool, model: String, shortcuts: [ShortcutInfo] = [], hasGitHub: Bool = false,
-                             vpsUser: String? = nil, now: Date = Date()) -> String {
+                             vpsUser: String? = nil, phoneKey: String? = nil, now: Date = Date()) -> String {
         let date = ISO8601DateFormatter.string(from: now, timeZone: .current, formatOptions: [.withFullDate])
         var text = """
         You are CoCode, an assistant on the user's iPhone. Today is \(date). Reply in the user's language.
@@ -143,9 +143,18 @@ enum ToolDefinitions {
             - Claude Code alone: curl -fsSL https://claude.ai/install.sh | bash, then ~/.local/bin/claude --version. \
               If claude.ai is unreachable from the server, npm install -g @anthropic-ai/claude-code works too (needs Node 18+).
             - Node.js 24 on Debian/Ubuntu: curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y nodejs
-            - Claude Code's key: the user can tap "Use the app's key" in the server settings, which writes \
-              ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY to ~/.cocode/env. Don't print keys in command output.
+            - Claude Code's key: the user taps "Use the app's key" (or Set up) in the server settings, which writes \
+              ANTHROPIC_BASE_URL, ANTHROPIC_API_KEY and model names to ~/.cocode/env (KEY=value lines, read by \
+              cocode-run for every task). Never print or copy keys. You may set the model lines yourself, e.g. \
+              ANTHROPIC_MODEL, ANTHROPIC_DEFAULT_OPUS_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL \
+              (gateways often use names like kiro/claude-opus-…; without ANTHROPIC_MODEL, Claude Code asks for its own \
+              default name, which a gateway may not know).
+            - Small servers (check free -m): Node installs and Claude Code need memory; with under 2 GB RAM and no swap, \
+              add a swap file first (e.g. 2 GB with fallocate/mkswap/swapon, and an /etc/fstab line) as root. Running out \
+              of memory also drops SSH connections mid-command.
+            - Kill leftover installer processes before retrying an install.
             - As root, Claude Code refuses "auto" mode; suggest a regular user (the server settings' Set up button can create one).
+            \(phoneKey.map { "This phone's SSH public key (safe to share): \($0)\nTo let the app log in as another user, append it to that user's ~/.ssh/authorized_keys (mode 600, ~/.ssh mode 700, owned by the user); then the user adds a server entry for that user with SSH key login. The app's Set up button can also create the regular user cocode and switch to it." } ?? "")
             Explain what you're about to run in one line before each command.
             """
         }

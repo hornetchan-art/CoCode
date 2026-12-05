@@ -206,7 +206,8 @@ final class ChatEngine: ObservableObject {
             let activeModel = model
             reply = try await client.stream(model: activeModel,
                                                 system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel, shortcuts: shortcutList, hasGitHub: hasGitHub,
-                                                                                 vpsUser: tasks.currentServer?.user),
+                                                                                 vpsUser: tasks.currentServer?.user,
+                                                                                 phoneKey: tasks.currentServer.map { _ in SSHKeys.publicKeyLine }),
                                                 messages: conversation.apiMessages(), tools: tools) { [weak self] delta in
                     self?.streamingText += delta
                 }
