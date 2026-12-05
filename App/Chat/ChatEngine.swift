@@ -13,6 +13,8 @@ final class ChatEngine: ObservableObject {
     /// A step waiting for the user's OK.
     @Published private(set) var pendingApproval: ApprovalPrompt?
     @Published private(set) var models: [AnthropicClient.Model] = []
+    /// Why the model list couldn't be fetched (shown in Settings, not in the chat).
+    @Published private(set) var modelsError: String?
     @Published var model: String {
         didSet { UserDefaults.standard.set(model, forKey: "chatModel") }
     }
@@ -51,12 +53,16 @@ final class ChatEngine: ObservableObject {
         guard let client = AnthropicClient() else { return }
         do {
             models = try await client.models()
-            if model.isEmpty || !models.contains(where: { $0.id == model }) {
+            modelsError = nil
+            // Keep a model the user typed in, even if the list doesn't include it.
+            if model.isEmpty {
                 // Prefer a Sonnet-class model for everyday chat; fall back to the newest.
                 model = models.first { $0.id.contains("sonnet") }?.id ?? models.first?.id ?? model
             }
         } catch {
-            self.error = error.localizedDescription
+            // Some proxies don't serve /v1/models. Chat still works with a typed model name.
+            models = []
+            modelsError = error.localizedDescription
         }
     }
 
@@ -105,7 +111,11 @@ final class ChatEngine: ObservableObject {
             return
         }
         if model.isEmpty { await loadModels() }
-        guard !model.isEmpty else { return }
+        guard !model.isEmpty else {
+            error = L.t("没拿到模型列表（\(modelsError ?? "")）。请到“设置”里手动填一个模型名。",
+                        "Couldn't get the model list (\(modelsError ?? "")). Type a model name in Settings.")
+            return
+        }
         busy = true
         error = nil
         defer {

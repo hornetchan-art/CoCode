@@ -20,7 +20,26 @@ struct SettingsView: View {
                         SecureField("sk-ant-…", text: $apiKey).textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
                         TextField(L.t("接口地址（可选，默认 api.anthropic.com）", "Base URL (optional, default api.anthropic.com)"), text: $baseURL)
                             .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L.t("模型", "Model")).font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                            TextField(L.t("模型名，比如 claude-sonnet-…", "Model name, e.g. claude-sonnet-…"), text: $chat.model)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled().font(Theme.mono(14)).fieldStyle()
+                            if !chat.models.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack {
+                                        ForEach(chat.models) { m in
+                                            Button(m.name) { chat.model = m.id }.buttonStyle(PillButtonStyle(filled: chat.model == m.id))
+                                        }
+                                    }
+                                }
+                            } else if let error = chat.modelsError {
+                                Text(L.t("拿不到模型列表：", "Couldn't fetch the model list: ") + error +
+                                     L.t("。可以直接在上面填模型名。", ". You can type the model name above."))
+                                    .font(Theme.text(12.5)).foregroundStyle(Theme.orange).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                         Button(L.t("保存", "Save")) {
+                            chat.model = chat.model.trimmingCharacters(in: .whitespacesAndNewlines)
                             Keychain.setString(apiKey, for: AnthropicClient.keyAccount)
                             let trimmed = baseURL.trimmingCharacters(in: .whitespaces)
                             UserDefaults.standard.set(trimmed.isEmpty ? nil : trimmed, forKey: AnthropicClient.baseURLKey)

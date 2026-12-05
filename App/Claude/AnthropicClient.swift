@@ -29,12 +29,27 @@ struct AnthropicClient {
     init?() {
         guard let key = Keychain.string(for: Self.keyAccount) else { return nil }
         apiKey = key
-        let custom = UserDefaults.standard.string(forKey: Self.baseURLKey).flatMap { URL(string: $0) }
-        baseURL = custom ?? URL(string: "https://api.anthropic.com")!
+        baseURL = Self.normalize(UserDefaults.standard.string(forKey: Self.baseURLKey))
+    }
+
+    /// Accepts "https://host", "https://host/", "https://host/v1" or "host"; returns the root
+    /// that "v1/…" paths are appended to. Defaults to api.anthropic.com.
+    static func normalize(_ text: String?) -> URL {
+        var value = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { return URL(string: "https://api.anthropic.com")! }
+        if !value.contains("://") { value = "https://" + value }
+        while value.hasSuffix("/") { value.removeLast() }
+        if value.hasSuffix("/v1") { value.removeLast(3) }
+        return URL(string: value) ?? URL(string: "https://api.anthropic.com")!
+    }
+
+    /// `path` may carry a query ("v1/models?limit=100"); appendingPathComponent would escape the "?".
+    static func endpoint(_ base: URL, _ path: String) -> URL {
+        URL(string: base.absoluteString + "/" + path) ?? base
     }
 
     private func request(_ path: String, method: String = "GET", body: Data? = nil) -> URLRequest {
-        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        var request = URLRequest(url: Self.endpoint(baseURL, path))
         request.httpMethod = method
         request.httpBody = body
         request.timeoutInterval = 300
