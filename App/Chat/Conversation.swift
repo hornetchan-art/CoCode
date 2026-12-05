@@ -33,7 +33,7 @@ struct Conversation: Codable, Identifiable, Hashable {
     /// 3. Only the newest `keepImages` images stay.
     /// The full history stays in `messages` for display.
     func apiMessages(keepImages: Int = 2, keepToolResults: Int = 4, trimTo: Int = 400) -> [JSONValue] {
-        var result = Array(messages[min(summaryUpTo, messages.count)...])
+        var result = Self.pairingToolResults(Array(messages[min(summaryUpTo, messages.count)...]))
         var remainingImages = keepImages
         var remainingResults = keepToolResults
         for m in result.indices.reversed() {
@@ -69,6 +69,43 @@ struct Conversation: Codable, Identifiable, Hashable {
             var content = result[0]["content"]?.arrayValue ?? []
             content.insert(["type": "text", "text": .string("[Summary of the earlier conversation]\n\(summary)\n[End of summary]")], at: 0)
             result[0]["content"] = .array(content)
+        }
+        return result
+    }
+
+    /// Every tool_use needs a tool_result in the next message, or the API rejects the
+    /// whole history. A chat saved mid-tool (the app was closed, or the reply was cut
+    /// off) lacks some; this adds stand-ins so the chat keeps working.
+    static func pairingToolResults(_ messages: [JSONValue]) -> [JSONValue] {
+        var result: [JSONValue] = []
+        var index = 0
+        while index < messages.count {
+            let message = messages[index]
+            result.append(message)
+            index += 1
+            guard message["role"]?.stringValue == "assistant",
+                  let blocks = message["content"]?.arrayValue else { continue }
+            let ids = blocks.filter { $0["type"]?.stringValue == "tool_use" }.compactMap { $0["id"]?.stringValue }
+            guard !ids.isEmpty else { continue }
+            let next = index < messages.count && messages[index]["role"]?.stringValue == "user" ? messages[index] : nil
+            var nextContent = next?["content"]?.arrayValue
+                ?? (next?["content"]?.stringValue).map { [["type": "text", "text": .string($0)]] } ?? []
+            let answered = Set(nextContent.filter { $0["type"]?.stringValue == "tool_result" }
+                .compactMap { $0["tool_use_id"]?.stringValue })
+            let missing: [JSONValue] = ids.filter { !answered.contains($0) }.map { id -> JSONValue in
+                ["type": "tool_result", "tool_use_id": .string(id), "is_error": true,
+                 "content": "Not run: the app was closed or the step was interrupted."]
+            }
+            guard !missing.isEmpty else { continue }
+            if var next {
+                // Tool results go first in the user message.
+                nextContent.insert(contentsOf: missing, at: 0)
+                next["content"] = .array(nextContent)
+                result.append(next)
+                index += 1
+            } else {
+                result.append(["role": "user", "content": .array(missing)])
+            }
         }
         return result
     }

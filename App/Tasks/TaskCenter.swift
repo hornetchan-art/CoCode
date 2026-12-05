@@ -206,6 +206,8 @@ final class TaskCenter: ObservableObject {
         repeat {
             result = try await poll(id: id, offset: offset)
             transcript.ingest(result.events)
+            // An older server could report `more` without moving on; don't loop forever.
+            guard result.offset > offset else { break }
             offset = result.offset
         } while result.more
         var lines = ["Status: \(result.status)"]

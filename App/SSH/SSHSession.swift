@@ -35,20 +35,39 @@ struct CommandOutput {
 actor SSHSession {
     let server: Server
     private var client: SSHClient?
+    /// A connect in progress, shared by every call that needs the connection meanwhile.
+    private var connecting: Task<ClientBox, Error>?
     /// The host key presented on first connect, for the app to save.
     private(set) var learnedHostKey: String?
+    /// The key every connection must present: the saved one, or the one seen on first
+    /// connect. Reconnects in this session are held to it even before the app saves it.
+    private var pinnedHostKey: String?
 
     init(server: Server) {
         self.server = server
+        pinnedHostKey = server.hostKey
     }
 
     /// Runs a command. `input` is written to its stdin (used for secrets, which
     /// would otherwise show up in the server's process list).
-    func run(_ command: String, input: String? = nil) async throws -> CommandOutput {
+    ///
+    /// `idempotent: false` is for commands that must not run twice (the chat's shell
+    /// commands). A dropped connection is then only retried when the command can't
+    /// have started; otherwise the error says it may have run.
+    func run(_ command: String, input: String? = nil, idempotent: Bool = true) async throws -> CommandOutput {
+        if !idempotent, client != nil {
+            // Check a possibly stale connection with a harmless command first, so the
+            // real one doesn't need a retry.
+            _ = try? await attempt("true", input: nil)
+        }
         do {
             return try await attempt(command, input: input)
         } catch let error as SSHError {
             throw error // Host key or missing password: retrying won't help.
+        } catch let first as StagedError where !idempotent && first.stage == .exec {
+            throw SSHError.connection(Self.explain(first.underlying, stage: .exec, server: server) + "\n"
+                + L.t("连接在命令执行期间断开，命令可能已经执行了，所以没有自动重试。",
+                      "The connection dropped while the command ran, so it may have run; it wasn't retried."))
         } catch let first {
             // The connection may have gone stale while the app was in the background; retry once.
             try? await client?.close()
@@ -89,8 +108,9 @@ actor SSHSession {
             if let input { return try await execute(command, input: input, on: client) }
             return try await execute(command, on: client)
         } catch {
+            // Only forget it if no other call has reconnected meanwhile.
+            if self.client === client { self.client = nil }
             try? await client.close()
-            self.client = nil
             throw StagedError(stage: .exec, underlying: error)
         }
     }
@@ -136,6 +156,21 @@ actor SSHSession {
 
     private func connected() async throws -> SSHClient {
         if let client, client.isConnected { return client }
+        if let connecting { return try await connecting.value.client }
+        let task = Task { ClientBox(client: try await self.connect()) }
+        connecting = task
+        defer { connecting = nil }
+        let client = try await task.value.client
+        self.client = client
+        return client
+    }
+
+    /// Lets the shared connect task hand back the (non-Sendable) client; it is only used inside this actor.
+    private struct ClientBox: @unchecked Sendable {
+        let client: SSHClient
+    }
+
+    private func connect() async throws -> SSHClient {
         let auth: SSHAuthenticationMethod
         switch server.auth {
         case .key:
@@ -144,7 +179,8 @@ actor SSHSession {
             guard let password = Keychain.string(for: server.passwordAccount) else { throw SSHError.noPassword }
             auth = .passwordBased(username: server.user, password: password)
         }
-        let validator = HostKeyCheck(expected: server.hostKey)
+        let expected = pinnedHostKey
+        let validator = HostKeyCheck(expected: expected)
         do {
             let client = try await SSHClient.connect(
                 host: server.host, port: server.port,
@@ -154,11 +190,11 @@ actor SSHSession {
                 connectTimeout: .seconds(15)
             )
             learnedHostKey = validator.seen
-            self.client = client
+            if pinnedHostKey == nil { pinnedHostKey = validator.seen }
             return client
         } catch {
             if let mismatch = validator.mismatch {
-                throw SSHError.hostKeyChanged(expected: server.hostKey ?? "", got: mismatch)
+                throw SSHError.hostKeyChanged(expected: expected ?? "", got: mismatch)
             }
             throw error
         }

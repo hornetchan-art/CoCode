@@ -5,7 +5,7 @@ An iPhone app for chatting with Claude and getting work done, in the look of [VI
 - **Chat** like OpenCat: the Anthropic Messages API with your own key, streaming, Markdown and code blocks, images, model picker.
 - **In-app browser** that the chat can drive: open pages, read them, click, type, scroll, take screenshots. You watch it happen and approve risky steps.
 - **Claude Code on your VPS over SSH**: start a task in a folder on the server, watch it live, approve its tool calls from the phone, follow up in the same session. It keeps running when you close the app.
-- **Browsers for VPS tasks**: a headless Chrome on the VPS (Playwright MCP), or Chrome on your own Mac through an SSH tunnel.
+- **Browsers for VPS tasks**: a Chrome on the VPS (Playwright MCP, headed in a virtual display), or Chrome on your own Mac through an SSH tunnel.
 
 Simplified Chinese UI for `zh-*` system languages, English otherwise.
 
@@ -19,7 +19,7 @@ iPhone (CoCode)
  └─ Tasks ── SSH ────────┴► VPS: ~/.cocode/bin/cocode-run
                                └─ claude -p --output-format stream-json
                                    ├─ cocode-approve (MCP) ◄── approvals from the phone
-                                   └─ Playwright MCP ─► headless Chrome on the VPS
+                                   └─ Playwright MCP ─► Chrome on the VPS (Xvfb)
                                                      └► Chrome on your Mac (ssh -R tunnel)
 ```
 
@@ -38,7 +38,7 @@ claude        # sign in once with a Claude subscription
 
 To use an API key or a compatible gateway instead, open the server in the app and tap **Use the app's key**. It copies the app's base URL and key into `~/.cocode/env` on the server (mode 600) as `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`, which Claude Code reads. The key is sent over the SSH channel's stdin so it doesn't show up in the server's process list; if a server doesn't pass stdin through, the app falls back to a command argument, which is briefly visible to other users on the same server.
 
-The installer adds Claude Code and the CoCode scripts. With root or passwordless sudo it also adds curl and python3 if missing, a 2 GB swap file on machines with under 2 GB of memory and no swap, Node.js 24, and Chrome for the VPS browser (skipped under 1.5 GB of memory; `COCODE_CHROME=1` forces it). If the official Claude Code installer fails or takes over 5 minutes, it falls back to npm.
+The installer adds Claude Code and the CoCode scripts. With root or passwordless sudo it also adds curl and python3 if missing, a 2 GB swap file on machines with under 2 GB of memory and no swap, Node.js 24, and Chrome plus Xvfb for the VPS browser, which runs headed in a private virtual display (skipped under 1.5 GB of memory; `COCODE_CHROME=1` forces it). If the official Claude Code installer fails or takes over 5 minutes, it falls back to npm.
 
 Easier: add the server in the app and tap **Set up**. Logged in as root, it installs the system parts, creates a regular user `cocode` with the phone's key, switches to it, and installs Claude Code there. The install runs in the background on the server, so closing the app doesn't stop it. If a step fails, ask the chat to finish the setup; it can run commands on the server with your approval. The app's server settings also have an "Install on server" button that runs the same command.
 

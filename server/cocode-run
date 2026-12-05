@@ -36,7 +36,7 @@ import sys
 import time
 
 # Bump when the app depends on a change here; the app updates older copies.
-VERSION = 2
+VERSION = 3
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")
@@ -49,6 +49,10 @@ PLAYWRIGHT_MCP = "@playwright/mcp@0.0.86"
 MAC_PORT = 9333
 MAC_CDP = "http://127.0.0.1:%d" % MAC_PORT
 POLL_CHUNK = 512 * 1024
+# A single event line longer than this is shrunk before it goes to the phone.
+MAX_LINE = 16 * 1024 * 1024
+LONG_STRING = 64 * 1024
+VIEWPORT = (1280, 800)
 
 MODES = {
     # CoCode mode -> (claude --permission-mode, ask the phone for other tools)
@@ -187,7 +191,48 @@ def port_open(port):
         return False
 
 
-def mcp_config(directory, browser):
+def start_xvfb(directory):
+    """Starts a private virtual display for the VPS browser. Returns (process, env vars)
+    or None if Xvfb isn't installed or won't start. Access needs a cookie that only
+    this user can read, so other users on the server can't watch or drive it."""
+    xvfb = shutil.which("Xvfb")
+    if not xvfb:
+        return None
+    import socket
+    auth_path = os.path.join(directory, "xauthority")
+    cookie = os.urandom(16)
+    screen = "%dx%dx24" % (VIEWPORT[0] + 80, VIEWPORT[1] + 200)
+
+    def field(data):
+        return len(data).to_bytes(2, "big") + data
+
+    for number in range(99, 160):
+        if os.path.exists("/tmp/.X%d-lock" % number) or os.path.exists("/tmp/.X11-unix/X%d" % number):
+            continue
+        # One .Xauthority entry: FamilyWild (any host), display number, MIT-MAGIC-COOKIE-1.
+        entry = ((0xFFFF).to_bytes(2, "big") + field(b"") + field(str(number).encode())
+                 + field(b"MIT-MAGIC-COOKIE-1") + field(cookie))
+        fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(entry)
+        process = subprocess.Popen([xvfb, ":%d" % number, "-screen", "0", screen, "-nolisten", "tcp",
+                                    "-auth", auth_path], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 5
+        while time.time() < deadline and process.poll() is None:
+            try:
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.connect("/tmp/.X11-unix/X%d" % number)
+                return process, {"DISPLAY": ":%d" % number, "XAUTHORITY": auth_path}
+            except OSError:
+                time.sleep(0.1)
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+    return None
+
+
+def mcp_config(directory, browser, headed=False):
     servers = {
         "cocode": {
             "command": sys.executable,
@@ -196,12 +241,13 @@ def mcp_config(directory, browser):
     }
     files = os.path.join(directory, "files")
     if browser == "vps":
-        servers["playwright"] = {
-            "command": "npx",
-            "args": ["-y", PLAYWRIGHT_MCP, "--headless", "--user-data-dir", BROWSER_PROFILE,
-                     "--output-dir", files, "--viewport-size", "1280x800"]
-                    + (["--no-sandbox"] if os.geteuid() == 0 else []),
-        }
+        args = ["-y", PLAYWRIGHT_MCP, "--user-data-dir", BROWSER_PROFILE,
+                "--output-dir", files, "--viewport-size", "%dx%d" % VIEWPORT]
+        if os.geteuid() == 0:
+            args.append("--no-sandbox")
+        # Headed when there is a display (a virtual one from start_xvfb): sites treat
+        # it like a normal browser. Headless only as a fallback.
+        servers["playwright"] = {"command": "npx", "args": args + ([] if headed else ["--headless"])}
     elif browser == "mac":
         servers["playwright"] = {
             "command": "npx",
@@ -310,10 +356,22 @@ def cmd_supervise(task_id):
         finish(meta_path, "failed", 127)
         return
 
+    display = None
+    if meta["browser"] == "vps":
+        if env.get("DISPLAY"):
+            display = (None, {})
+        else:
+            display = start_xvfb(directory)
+            if display:
+                env.update(display[1])
+            else:
+                note("info", "Xvfb isn't installed, so the VPS browser runs headless.")
+
     permission_mode, ask_phone = MODES[meta["mode"]]
-    cmd = [claude, "-p", prompt, "--output-format", "stream-json", "--verbose",
+    # The prompt goes in on stdin: as an argument, any user on the server could read it with `ps`.
+    cmd = [claude, "-p", "--output-format", "stream-json", "--verbose",
            "--permission-mode", permission_mode,
-           "--mcp-config", mcp_config(directory, meta["browser"])]
+           "--mcp-config", mcp_config(directory, meta["browser"], headed=display is not None)]
     if ask_phone:
         cmd += ["--permission-prompt-tool", "mcp__cocode__approve"]
     if meta.get("model"):
@@ -328,10 +386,21 @@ def cmd_supervise(task_id):
 
     # Own process group, so stop can end claude and its MCP servers together
     # while this supervisor survives to record the session id.
-    process = subprocess.Popen(cmd, cwd=meta["cwd"], env=env, stdin=subprocess.DEVNULL,
+    process = subprocess.Popen(cmd, cwd=meta["cwd"], env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     meta["claudePid"] = process.pid
     write_json(meta_path, meta)
+
+    import threading
+
+    def write_prompt():
+        try:
+            process.stdin.write(prompt.encode("utf-8"))
+            process.stdin.close()
+        except OSError:
+            pass  # claude exited early; its stderr says why.
+
+    threading.Thread(target=write_prompt, daemon=True).start()
 
     stderr_lines = []
 
@@ -340,7 +409,6 @@ def cmd_supervise(task_id):
             stderr_lines.append(raw.decode("utf-8", "replace"))
             del stderr_lines[:-50]
 
-    import threading
     threading.Thread(target=read_stderr, daemon=True).start()
 
     session_id = meta.get("sessionId")
@@ -357,6 +425,12 @@ def cmd_supervise(task_id):
             if message.get("type") == "result" and isinstance(message.get("total_cost_usd"), (int, float)):
                 cost += message["total_cost_usd"]
     code = process.wait()
+    if display and display[0]:
+        display[0].terminate()
+        try:
+            display[0].wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            display[0].kill()
     if code != 0 and stderr_lines:
         note("error", "".join(stderr_lines).strip()[-4000:])
 
@@ -398,8 +472,9 @@ def pending_approvals(directory):
 
 
 def summary(meta, directory):
-    approvals = pending_approvals(directory)
     status = current_status(meta)
+    # Requests left over from a run that ended can no longer be answered.
+    approvals = pending_approvals(directory) if status in ("running", "waiting") else []
     if status == "running" and approvals:
         status = "waiting"
     return {
@@ -419,17 +494,83 @@ def cmd_poll(task_id, offset):
         offset = max(0, int(offset))
     except ValueError:
         fail("bad offset")
-    with open(os.path.join(directory, "events.jsonl"), "rb") as f:
+    events_path = os.path.join(directory, "events.jsonl")
+    with open(events_path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
         f.seek(offset)
         data = f.read(POLL_CHUNK)
-    # Only hand back whole lines; the rest arrives on the next poll.
-    cut = data.rfind(b"\n")
-    data = data[:cut + 1] if cut >= 0 else b""
+        # Only hand back whole lines; the rest arrives on the next poll.
+        cut = data.rfind(b"\n")
+        if cut >= 0:
+            data = data[:cut + 1]
+            consumed = len(data)
+        elif len(data) == POLL_CHUNK:
+            # One line longer than a whole chunk (a screenshot, say): read it to its end
+            # and send a shrunk copy, so the transcript never stalls on it.
+            line, consumed = long_line(f, data)
+            data = line
+        else:
+            data, consumed = b"", 0  # A line still being written.
     result = summary(meta, directory)
-    result["offset"] = offset + len(data)
-    result["more"] = len(data) == POLL_CHUNK or (cut < 0 and len(data) > 0)
+    result["offset"] = offset + consumed
+    result["more"] = result["offset"] < size and consumed > 0
     result["events"] = data.decode("utf-8", "replace")
     out(result)
+
+
+def long_line(f, start):
+    """Reads the rest of a line that began with `start`. Returns (bytes to send, bytes consumed)."""
+    parts = [start]
+    total = len(start)
+    complete = False
+    while total <= MAX_LINE:
+        chunk = f.read(POLL_CHUNK)
+        if not chunk:
+            break
+        end = chunk.find(b"\n")
+        if end >= 0:
+            parts.append(chunk[:end + 1])
+            total += end + 1
+            complete = True
+            break
+        parts.append(chunk)
+        total += len(chunk)
+    if not complete and total <= MAX_LINE:
+        return b"", 0  # Still being written; try again on the next poll.
+    if not complete:
+        # Absurdly long: skip to the end of it without holding it all in memory.
+        while True:
+            chunk = f.read(POLL_CHUNK)
+            if not chunk:
+                return b"", 0
+            end = chunk.find(b"\n")
+            if end >= 0:
+                total += end + 1
+                break
+            total += len(chunk)
+        note = {"type": "cocode", "subtype": "error", "text": "(skipped an event of %d MB)" % (total >> 20)}
+        return (json.dumps(note) + "\n").encode("utf-8"), total
+    raw = b"".join(parts)
+    try:
+        shrunk = json.dumps(shrink(json.loads(raw)), ensure_ascii=False) + "\n"
+    except ValueError:
+        shrunk = json.dumps({"type": "cocode", "subtype": "error",
+                             "text": "(skipped an unreadable event of %d KB)" % (total >> 10)}) + "\n"
+    return shrunk.encode("utf-8"), total
+
+
+def shrink(value):
+    """Replaces images and very long strings, which the phone can't show anyway."""
+    if isinstance(value, dict):
+        source = value.get("source")
+        if value.get("type") == "image" and isinstance(source, dict) and len(str(source.get("data", ""))) > LONG_STRING:
+            return {"type": "text", "text": "[large image omitted; the task's files folder has screenshots]"}
+        return {k: shrink(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shrink(v) for v in value]
+    if isinstance(value, str) and len(value) > LONG_STRING:
+        return value[:LONG_STRING] + "\n…[%d more characters omitted]" % (len(value) - LONG_STRING)
+    return value
 
 
 def cmd_answer(task_id, req_id, arg):

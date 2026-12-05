@@ -21,7 +21,8 @@ struct RemoteRunner {
     func shell(_ command: String, timeoutSeconds: Int) async throws -> CommandOutput {
         let script = Data(command.utf8).base64EncodedString()
         let seconds = max(5, min(timeoutSeconds, 1800))
-        return try await session.run("echo \(script) | base64 -d | timeout -k 5 \(seconds) bash -l 2>&1; echo \"__cocode_exit=$?\"")
+        return try await session.run("echo \(script) | base64 -d | timeout -k 5 \(seconds) bash -l 2>&1; echo \"__cocode_exit=$?\"",
+                                     idempotent: false)
     }
 
     /// Logs in and runs `echo`; true if the server answered.
@@ -34,7 +35,7 @@ struct RemoteRunner {
     }
 
     /// cocode-run version this app needs (server/cocode-run VERSION).
-    static let requiredVersion = 2
+    static let requiredVersion = 3
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
     /// Replaces ~/.cocode/bin's scripts with the current ones from GitHub. Fast; leaves
@@ -110,8 +111,8 @@ struct RemoteRunner {
     func setEnv(_ values: [String: String]) async throws {
         do {
             try await setEnvOnce(values)
-        } catch SSHError.remote(let message) where message == "bad keys" {
-            // An older cocode-run that doesn't know the model keys yet.
+        } catch SSHError.remote(let message) where message == "bad keys" || message.hasPrefix("usage:") {
+            // An older cocode-run that doesn't know these keys, or setenv on stdin, yet.
             try await updateScripts()
             try await setEnvOnce(values)
         }
@@ -119,14 +120,9 @@ struct RemoteRunner {
 
     private func setEnvOnce(_ values: [String: String]) async throws {
         let payload = Self.encode(values.mapValues { JSONValue.string($0) })
-        var output: CommandOutput
-        do {
-            output = try await withTimeout(seconds: 20) { try await session.run(Self.runner + " setenv", input: payload + "\n") }
-        } catch {
-            output = CommandOutput(stdout: "", stderr: error.localizedDescription, exitCode: -1)
-        }
-        if output.exitCode != 0 || output.stdout.contains("no input on stdin") {
-            // Some servers don't pass stdin through; send it as an argument instead.
+        var output = try await withTimeout(seconds: 20) { try await session.run(Self.runner + " setenv", input: payload + "\n") }
+        if output.stdout.contains("no input on stdin") {
+            // This server doesn't pass stdin through; send it as an argument instead.
             // It's visible in the process list for a moment, which only matters on shared servers.
             output = try await session.run(Self.runner + " setenv " + payload)
         }

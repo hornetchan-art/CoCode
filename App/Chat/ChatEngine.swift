@@ -28,6 +28,7 @@ final class ChatEngine: ObservableObject {
     let tasks: TaskCenter
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
     private var pendingAlwaysKey: String?
+    private var pendingApprovalChat: UUID?
     /// Steps the user allowed for the rest of a chat, by conversation.
     private var allowedForChat: [UUID: Set<String>] = [:]
     private var running: Task<Void, Never>?
@@ -93,16 +94,18 @@ final class ChatEngine: ObservableObject {
             conversation.messages.append(["role": "user", "content": .array(content)])
             if conversation.title.isEmpty { conversation.title = String(trimmed.prefix(40)) }
         }
+        // Busy right away, so a second tap can't start another loop while models load.
+        busy = true
         running = Task { await respond(in: id) }
     }
 
     /// Summarizes the older part of the current chat now.
     func compactNow() {
         guard !busy, let id = currentID else { return }
+        busy = true
         running = Task {
-            guard let client = AnthropicClient() else { error = AnthropicError.noKey.localizedDescription; return }
-            busy = true
             defer { busy = false; save() }
+            guard let client = AnthropicClient() else { error = AnthropicError.noKey.localizedDescription; return }
             let done = await compact(id, client: client, force: true)
             if !done { error = L.t("现在还没有可以压缩的内容（至少要有两轮对话）。", "Nothing to compact yet (needs at least two exchanges).") }
         }
@@ -152,19 +155,22 @@ final class ChatEngine: ObservableObject {
     }
 
     func answer(_ decision: ApprovalDecision) {
-        if decision == .allowForChat, let key = pendingAlwaysKey, let id = currentID {
+        // Remembered for the chat that asked, even if the user switched chats meanwhile.
+        if decision == .allowForChat, let key = pendingAlwaysKey, let id = pendingApprovalChat {
             allowedForChat[id, default: []].insert(key)
         }
         pendingApproval = nil
         pendingAlwaysKey = nil
+        pendingApprovalChat = nil
         approvalContinuation?.resume(returning: decision != .deny)
         approvalContinuation = nil
     }
 
-    private func ask(_ prompt: ApprovalPrompt) async -> Bool {
+    private func ask(_ prompt: ApprovalPrompt, in id: UUID) async -> Bool {
         if Task.isCancelled { return false }
-        if let key = prompt.alwaysKey, let id = currentID, allowedForChat[id]?.contains(key) == true { return true }
+        if let key = prompt.alwaysKey, allowedForChat[id]?.contains(key) == true { return true }
         return await withCheckedContinuation { continuation in
+            pendingApprovalChat = id
             pendingAlwaysKey = prompt.alwaysKey
             approvalContinuation = continuation
             pendingApproval = prompt
@@ -172,6 +178,12 @@ final class ChatEngine: ObservableObject {
     }
 
     private func respond(in id: UUID) async {
+        busy = true
+        defer {
+            busy = false
+            streamingText = ""
+            save()
+        }
         guard let client = AnthropicClient() else {
             error = AnthropicError.noKey.localizedDescription
             return
@@ -182,19 +194,13 @@ final class ChatEngine: ObservableObject {
                         "Couldn't get the model list (\(modelsError ?? "")). Type a model name in Settings.")
             return
         }
-        busy = true
         error = nil
-        defer {
-            busy = false
-            streamingText = ""
-            save()
-        }
         let hasVPS = tasks.currentServer != nil
         let hasGitHub = GitHubClient() != nil
         let shortcutList = ShortcutBridge.shared.shortcuts
         let tools = ToolDefinitions.browser + ToolDefinitions.shortcuts + (hasVPS ? ToolDefinitions.vps : [])
             + (hasGitHub ? ToolDefinitions.github : [])
-        let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0) ?? false })
+        let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0, in: id) ?? false })
 
         for _ in 0 ..< Self.maxRounds {
             await compact(id, client: client, force: false)
@@ -224,7 +230,19 @@ final class ChatEngine: ObservableObject {
                 mutate(id) { $0.messages.append(["role": "assistant", "content": .array(content)]) }
             }
             streamingText = ""
-            guard reply.stopReason == "tool_use", !reply.toolUses.isEmpty else { return }
+            guard !reply.toolUses.isEmpty else { return }
+            guard reply.stopReason == "tool_use" else {
+                // Cut off mid-call (max_tokens, or the stream ended early). The tool_use still
+                // needs a tool_result, or every later request in this chat fails.
+                let results: [JSONValue] = reply.toolUses.map { use -> JSONValue in
+                    ["type": "tool_result", "tool_use_id": .string(use["id"]?.stringValue ?? ""),
+                     "content": "Not run: the reply was cut off before this call was complete.", "is_error": true]
+                }
+                mutate(id) { $0.messages.append(["role": "user", "content": .array(results)]) }
+                error = L.t("回复被截断了，最后一步没有执行。说“继续”可以接着做。",
+                            "The reply was cut off, so its last step didn't run. Say “continue” to go on.")
+                return
+            }
 
             var results: [JSONValue] = []
             for use in reply.toolUses {

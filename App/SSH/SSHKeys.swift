@@ -7,8 +7,15 @@ enum SSHKeys {
     private static let account = "ssh-ed25519-private"
 
     static var privateKey: Curve25519.Signing.PrivateKey {
-        if let raw = Keychain.data(for: account), let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) {
-            return key
+        switch Keychain.lookup(account) {
+        case let .found(raw):
+            if let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) { return key }
+        case .unavailable:
+            // Keychain not readable right now: use a throwaway key (login fails this once)
+            // rather than overwriting the saved one every server trusts.
+            return Curve25519.Signing.PrivateKey()
+        case .missing:
+            break
         }
         let key = Curve25519.Signing.PrivateKey()
         Keychain.set(key.rawRepresentation, for: account)

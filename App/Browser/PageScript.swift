@@ -26,7 +26,10 @@ enum PageScript {
     C.sensitive = (el) => {
       const hay = [el.type, el.name, el.id, el.autocomplete, el.placeholder, el.getAttribute('aria-label')]
         .join(' ').toLowerCase();
-      return el.type === 'password' || /pass|密码|card|cc-|cvc|cvv|卡号|ssn|身份证|otp|验证码|pin/.test(hay);
+      // Short words only as whole words, so "shipping" or "compass" don't count.
+      return el.type === 'password' ||
+        /password|passwd|passcode|密码|card|cc-|cvc|cvv|卡号|身份证|验证码|one-time-code/.test(hay) ||
+        /(^|[^a-z])(pass|pin|otp|ssn)([^a-z]|$)/.test(hay);
     };
     C.submits = (el) => {
       const tag = el.tagName.toLowerCase();
@@ -83,6 +86,8 @@ enum PageScript {
     static let click = prelude + #"""
     const el = C.find(index);
     if (!el) return { ok: false, error: 'No element ' + index + '; call browser_read again.' };
+    // The page can move data-cocode while the app waits; check again right before acting.
+    if (recheck && C.submits(el)) return { ok: false, error: 'The element changed since it was checked; call browser_read again.' };
     el.scrollIntoView({ block: 'center', inline: 'center' });
     C.flash(el);
     el.focus();
@@ -95,6 +100,9 @@ enum PageScript {
     static let type = prelude + #"""
     const el = C.find(index);
     if (!el) return { ok: false, error: 'No element ' + index + '; call browser_read again.' };
+    // Checked again right before typing: the page can move data-cocode while the app waits.
+    if (C.sensitive(el)) return { ok: false, error: 'That field looks like a password or payment field. Ask the user to fill it in themselves in the Browser tab.' };
+    if (recheck && C.submits(el)) return { ok: false, error: 'The element changed since it was checked; call browser_read again.' };
     el.scrollIntoView({ block: 'center' });
     C.flash(el);
     el.focus();

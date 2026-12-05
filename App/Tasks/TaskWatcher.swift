@@ -41,8 +41,12 @@ final class TaskWatcher: ObservableObject {
     /// Returns true when more output is waiting.
     @discardableResult
     func pollOnce() async -> Bool {
+        let from = offset
         do {
-            let result = try await center.poll(id: id, offset: offset)
+            let result = try await center.poll(id: id, offset: from)
+            // Another poll (from answer, follow or stop) finished first and already
+            // took these events; ingesting them again would duplicate rows.
+            guard offset == from else { return true }
             if !result.events.isEmpty { transcript.ingest(result.events) }
             offset = result.offset
             summary = result.summary

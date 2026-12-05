@@ -103,6 +103,11 @@ elif [[ "$want_chrome" == "1" && $CAN_ROOT -eq 1 ]] && command -v npx >/dev/null
 elif [[ "$want_chrome" == "0" ]]; then
   warn "Skipping Chrome ($(mem_mb) MB of memory). The VPS browser stays off; set COCODE_CHROME=1 to install it anyway."
 fi
+# The VPS browser runs headed inside a virtual display (Xvfb); without it, it falls back to headless.
+if { command -v google-chrome >/dev/null || command -v google-chrome-stable >/dev/null; } && ! command -v Xvfb >/dev/null; then
+  if command -v apt-get >/dev/null; then xvfb_pkg=xvfb; else xvfb_pkg=xorg-x11-server-Xvfb; fi
+  pkg_install $xvfb_pkg || warn "Couldn't install Xvfb; the VPS browser will run headless."
+fi
 
 if [[ "${COCODE_SYSTEM_ONLY:-0}" == "1" ]]; then
   say "System parts done."

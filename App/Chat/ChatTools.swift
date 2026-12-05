@@ -87,13 +87,14 @@ struct ChatTools {
             case "browser_click":
                 let index = input["index"]?.intValue ?? -1
                 let element = try await describe(index)
-                if needsApproval(element: element, typing: false, submit: false) {
+                let asked = needsApproval(element: element, typing: false, submit: false)
+                if asked {
                     guard await ask(ApprovalPrompt(title: L.t("点击", "Click"), detail: element?.label ?? "#\(index)",
                                                    warning: element?.warning)) else { return declined() }
                 }
                 browser.activity = L.t("点击 \(element?.label ?? "#\(index)")", "Clicking \(element?.label ?? "#\(index)")")
                 defer { browser.activity = nil }
-                let result = try await browser.run(PageScript.click, ["index": index])
+                let result = try await browser.run(PageScript.click, ["index": index, "recheck": recheck(asked: asked)])
                 if let error = (result as? [String: Any])?["error"] as? String { return (.string(error), true) }
                 await browser.settle()
                 return (.string(try await pageSummary()), false)
@@ -106,14 +107,16 @@ struct ChatTools {
                 if element?.sensitive == true {
                     return (.string("That field looks like a password or payment field. Ask the user to fill it in themselves in the Browser tab."), true)
                 }
-                if needsApproval(element: element, typing: true, submit: submit) {
+                let asked = needsApproval(element: element, typing: true, submit: submit)
+                if asked {
                     let what = L.t("在“\(element?.label ?? "#\(index)")”输入：\(text)", "Type into “\(element?.label ?? "#\(index)")”: \(text)")
                     guard await ask(ApprovalPrompt(title: submit ? L.t("输入并提交", "Type and submit") : L.t("输入", "Type"),
                                                    detail: what, warning: element?.warning)) else { return declined() }
                 }
                 browser.activity = L.t("输入中", "Typing")
                 defer { browser.activity = nil }
-                let result = try await browser.run(PageScript.type, ["index": index, "text": text, "submit": submit])
+                let result = try await browser.run(PageScript.type, ["index": index, "text": text, "submit": submit,
+                                                                     "recheck": recheck(asked: asked)])
                 if let error = (result as? [String: Any])?["error"] as? String { return (.string(error), true) }
                 if submit { await browser.settle() }
                 return (.string(try await pageSummary()), false)
@@ -244,6 +247,12 @@ struct ChatTools {
         guard let info = try await browser.run(PageScript.describe, ["index": index]) as? [String: Any] else { return nil }
         let label = (info["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "\(info["tag"] as? String ?? "") #\(index)"
         return Element(label: label, sensitive: info["sensitive"] as? Bool ?? false, submits: info["submits"] as? Bool ?? false)
+    }
+
+    /// Whether the page script must refuse a submit-like element: it wasn't one when
+    /// checked, so the user wasn't asked, and the policy would have asked.
+    private func recheck(asked: Bool) -> Bool {
+        !asked && BrowserConfirm.current == .risky
     }
 
     private func needsApproval(element: Element?, typing: Bool, submit: Bool) -> Bool {
