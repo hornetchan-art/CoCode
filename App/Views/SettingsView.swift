@@ -376,53 +376,64 @@ struct ServerEditor: View {
         steps[index].detail = detail
     }
 
+    private func step(_ title: String) -> Int {
+        steps.append(SetupStep(title: title))
+        return steps.count - 1
+    }
+
+    private static let regularUser = "cocode"
+
     private func setup() async {
         persist()
         working = true
         status = nil
         installLog = nil
+        steps = []
         let background = UIApplication.shared.beginBackgroundTask(withName: "CoCode setup", expirationHandler: nil)
         defer {
             working = false
             UIApplication.shared.endBackgroundTask(background)
         }
-        steps = [
-            SetupStep(title: L.t("连接服务器", "Connect")),
-            SetupStep(title: L.t("安装 Claude Code 和 Node 24", "Install Claude Code and Node 24")),
-            SetupStep(title: L.t("给 Claude Code 配 Key", "Give Claude Code a key")),
-            SetupStep(title: L.t("检查", "Check")),
-        ]
 
-        set(0, .running)
+        var i = step(L.t("连接服务器", "Connect"))
+        set(i, .running)
         do {
             try await tasks.ping(server)
-            set(0, .done)
+            set(i, .done, "\(server.user)@\(server.host)")
         } catch {
-            set(0, .failed, error.localizedDescription)
+            set(i, .failed, error.localizedDescription)
             return
         }
 
-        set(1, .running)
-        let before = try? await tasks.check(server)
-        let major = Int((before?.nodeVersion ?? "").dropFirst().split(separator: ".").first ?? "") ?? 0
-        if let before, before.claude != nil, before.npx != nil, major >= 24 {
-            set(1, .skipped, L.t("已经装好了", "Already installed"))
-        } else {
-            set(1, .running, L.t("在服务器后台安装中，几分钟。关掉 App 也会继续；再打开这里点“一键设置”会接着看进度。",
-                                 "Installing in the background on the server, a few minutes. It keeps going if you close the app; tap Set up again to follow it."))
+        // Logged in as root: install the system parts (Node, Chrome) as root, then
+        // move to a regular user, because Claude Code refuses "allow everything" as root.
+        if server.user == "root" {
+            i = step(L.t("用 root 安装系统组件（Node 24、Chrome）", "Install system parts as root (Node 24, Chrome)"))
+            guard await installStep(i, skipIfReady: false) else { return }
+
+            i = step(L.t("创建普通用户 \(Self.regularUser)", "Create regular user \(Self.regularUser)"))
+            set(i, .running)
             do {
-                let code = try await runInstall()
-                if code == 0 { set(1, .done) } else {
-                    set(1, .failed, L.t("安装出错（退出码 \(code)），看下面的日志。", "Install failed (exit \(code)); see the log below."))
-                    return
-                }
+                try await tasks.createUser(on: server, name: Self.regularUser)
+                // Same host and host key; log in as the new user with this phone's key from now on.
+                server.user = Self.regularUser
+                server.auth = .key
+                if let saved = tasks.servers.first(where: { $0.id == server.id }) { server.hostKey = saved.hostKey }
+                tasks.save(server)
+                try await tasks.ping(server)
+                set(i, .done, L.t("以后用 \(Self.regularUser) + 这台手机的密钥登录（没有 sudo）。任务的目录在 /home/\(Self.regularUser)。",
+                                  "From now on this server logs in as \(Self.regularUser) with this phone's key (no sudo). Task folders live in /home/\(Self.regularUser)."))
             } catch {
-                set(1, .failed, error.localizedDescription)
+                set(i, .failed, error.localizedDescription)
                 return
             }
         }
 
-        set(2, .running)
+        i = step(L.t("安装 Claude Code 和 CoCode 脚本", "Install Claude Code and CoCode's scripts"))
+        guard await installStep(i, skipIfReady: true) else { return }
+
+        i = step(L.t("给 Claude Code 配 Key", "Give Claude Code a key"))
+        set(i, .running)
         if let key = Keychain.string(for: AnthropicClient.keyAccount) {
             let base = AnthropicClient.normalize(UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey)).absoluteString
             let model = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -431,22 +442,49 @@ struct ServerEditor: View {
                     "ANTHROPIC_BASE_URL": base == "https://api.anthropic.com" ? "" : base,
                     "ANTHROPIC_API_KEY": key, "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_MODEL": model,
                 ])
-                set(2, .done, base)
+                set(i, .done, base)
             } catch {
-                set(2, .failed, error.localizedDescription)
+                set(i, .failed, error.localizedDescription)
                 return
             }
         } else {
-            set(2, .skipped, L.t("App 里没填 Key。用 Claude 订阅的话，在服务器上运行一次 claude 登录。", "No key in the app. With a Claude subscription, run claude once on the server to sign in."))
+            set(i, .skipped, L.t("App 里没填 Key。用 Claude 订阅的话，在服务器上以 \(server.user) 运行一次 claude 登录。", "No key in the app. With a Claude subscription, run claude once on the server as \(server.user) to sign in."))
         }
 
-        set(3, .running)
+        i = step(L.t("检查", "Check"))
+        set(i, .running)
         do {
             let check = try await tasks.check(server)
-            set(3, check.claude != nil ? .done : .failed, describe(check))
+            set(i, check.claude != nil ? .done : .failed, describe(check))
         } catch {
-            set(3, .failed, error.localizedDescription)
+            set(i, .failed, error.localizedDescription)
         }
+    }
+
+    /// Runs (or rejoins) the background installer for the current login.
+    /// With skipIfReady, skips when Claude Code and Node 24 are already there.
+    private func installStep(_ i: Int, skipIfReady: Bool) async -> Bool {
+        set(i, .running)
+        if skipIfReady, let check = try? await tasks.check(server), check.claude != nil {
+            let major = Int((check.nodeVersion ?? "").dropFirst().split(separator: ".").first ?? "") ?? 0
+            if check.npx != nil, major >= 24 {
+                set(i, .skipped, L.t("已经装好了", "Already installed"))
+                return true
+            }
+        }
+        set(i, .running, L.t("在服务器后台安装中，几分钟。关掉 App 也会继续；回来再点“一键设置”会接着看进度。",
+                             "Installing in the background on the server, a few minutes. It keeps going if you close the app; tap Set up again to follow it."))
+        do {
+            let code = try await runInstall()
+            if code == 0 {
+                set(i, .done)
+                return true
+            }
+            set(i, .failed, L.t("安装出错（退出码 \(code)），看下面的日志。", "Install failed (exit \(code)); see the log below."))
+        } catch {
+            set(i, .failed, error.localizedDescription)
+        }
+        return false
     }
 
     private func useAppKey() async {

@@ -100,6 +100,10 @@ final class TaskCenter: ObservableObject {
         await recordHostKey(for: server)
     }
 
+    func createUser(on server: Server, name: String) async throws {
+        try await runner(for: server).createUser(name, publicKey: SSHKeys.publicKeyLine)
+    }
+
     func startInstall(on server: Server) async throws {
         try await runner(for: server).startInstall()
     }

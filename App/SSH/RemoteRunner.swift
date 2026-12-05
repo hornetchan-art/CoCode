@@ -99,6 +99,33 @@ struct RemoteRunner {
         try await session.run(Self.installCommand + " 2>&1")
     }
 
+    /// As root: creates a regular user (if missing) and lets this phone's key log in as it.
+    /// Claude Code refuses "allow everything" as root, and a separate user keeps tasks
+    /// away from the rest of the system. The user gets no sudo.
+    func createUser(_ name: String, publicKey: String) async throws {
+        guard name.range(of: "^[a-z_][a-z0-9_-]{0,31}$", options: .regularExpression) != nil,
+              publicKey.range(of: "^ssh-ed25519 [A-Za-z0-9+/=]+ [A-Za-z0-9._-]+$", options: .regularExpression) != nil
+        else { throw SSHError.remote("bad user name or key") }
+        let script = """
+        set -e
+        [ "$(id -u)" = 0 ] || { echo "not root"; exit 1; }
+        if ! id -u \(name) >/dev/null 2>&1; then
+          if command -v useradd >/dev/null; then useradd -m -s /bin/bash \(name); else adduser --disabled-password --gecos "" \(name); fi
+        fi
+        H=$(getent passwd \(name) | cut -d: -f6)
+        mkdir -p "$H/.ssh"
+        touch "$H/.ssh/authorized_keys"
+        grep -qxF '\(publicKey)' "$H/.ssh/authorized_keys" || echo '\(publicKey)' >> "$H/.ssh/authorized_keys"
+        chown -R \(name):"$(id -gn \(name))" "$H/.ssh"
+        chmod 700 "$H/.ssh"; chmod 600 "$H/.ssh/authorized_keys"
+        echo "user-ready $H"
+        """
+        let output = try await session.run(script)
+        guard output.stdout.contains("user-ready") else {
+            throw SSHError.remote(L.t("创建用户失败：", "Couldn't create the user: ") + (output.stderr + output.stdout).prefix(600))
+        }
+    }
+
     struct InstallProgress {
         var running: Bool
         var exitCode: Int?
