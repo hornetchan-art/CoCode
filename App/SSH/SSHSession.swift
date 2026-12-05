@@ -9,6 +9,8 @@ enum SSHError: LocalizedError {
     case noPassword
     case remote(String)
     case badReply(String)
+    /// A connection-level failure, already explained for the user.
+    case connection(String)
 
     var errorDescription: String? {
         switch self {
@@ -16,7 +18,7 @@ enum SSHError: LocalizedError {
             return L.t("服务器的主机密钥变了，可能有人在中间拦截。原来是 \(SSHKeys.fingerprint(openSSHLine: expected))，现在是 \(SSHKeys.fingerprint(openSSHLine: got))。如果你重装过服务器，在服务器设置里点“忘记主机密钥”。",
                        "The server's host key changed, which can mean someone is intercepting the connection. Expected \(SSHKeys.fingerprint(openSSHLine: expected)), got \(SSHKeys.fingerprint(openSSHLine: got)). If you reinstalled the server, tap “Forget host key” in its settings.")
         case .noPassword: return L.t("还没填密码", "No password saved")
-        case let .remote(message): return message
+        case let .remote(message), let .connection(message): return message
         case let .badReply(text): return L.t("服务器返回了看不懂的内容：", "Unexpected reply from the server: ") + String(text.prefix(300))
         }
     }
@@ -42,15 +44,68 @@ actor SSHSession {
 
     func run(_ command: String) async throws -> CommandOutput {
         do {
-            return try await execute(command, on: try await connected())
+            return try await attempt(command)
         } catch let error as SSHError {
             throw error
         } catch {
             // The connection may have gone stale while the app was in the background; retry once.
             try? await client?.close()
             client = nil
-            return try await execute(command, on: try await connected())
+            return try await attempt(command)
         }
+    }
+
+    private enum Stage { case connect, exec }
+
+    private func attempt(_ command: String) async throws -> CommandOutput {
+        let client: SSHClient
+        do {
+            client = try await connected()
+        } catch let error as SSHError {
+            throw error
+        } catch {
+            throw SSHError.connection(Self.explain(error, stage: .connect, server: server))
+        }
+        do {
+            return try await execute(command, on: client)
+        } catch {
+            try? await client.close()
+            self.client = nil
+            throw SSHError.connection(Self.explain(error, stage: .exec, server: server))
+        }
+    }
+
+    /// Turns SSH and socket errors into a sentence plus the raw error, so a
+    /// report always says which step failed and why.
+    private static func explain(_ error: Error, stage: Stage, server: Server) -> String {
+        let raw = String(describing: error)
+        let lower = raw.lowercased()
+        var hint: String
+        if error is SSHClientError || lower.contains("allauthenticationoptionsfailed") || lower.contains("invaliduserauthsignature") {
+            hint = server.auth == .key
+                ? L.t("服务器拒绝登录。检查用户名对不对，以及“设置”里这台手机的公钥有没有加到该用户的 ~/.ssh/authorized_keys（文件权限要是 600，~/.ssh 是 700）。",
+                      "The server refused the login. Check the user name, and that this phone's public key from Settings is in that user's ~/.ssh/authorized_keys (mode 600, ~/.ssh mode 700).")
+                : L.t("服务器拒绝登录：用户名或密码不对，或者服务器关闭了密码登录（PasswordAuthentication no）。",
+                      "The server refused the login: wrong user or password, or password login is disabled (PasswordAuthentication no).")
+        } else if lower.contains("keyexchangenegotiationfailure") || lower.contains("unsupportedversion") {
+            hint = L.t("和服务器谈不拢加密算法。", "Couldn't agree on encryption algorithms with the server.")
+        } else if lower.contains("connection refused") || lower.contains("econnrefused") {
+            hint = L.t("连接被拒绝：端口不对，或者 SSH 服务没开。", "Connection refused: wrong port, or SSH isn't running.")
+        } else if lower.contains("timeout") || lower.contains("timed out") {
+            hint = L.t("连接超时：地址不对、防火墙挡住了，或者网络不通。", "Timed out: wrong address, a firewall, or no network.")
+        } else if lower.contains("tcpshutdown") || lower.contains("eof") || lower.contains("ioonclosedchannel") || lower.contains("alreadyclosed") {
+            hint = stage == .connect
+                ? L.t("服务器在登录过程中断开了连接（常见原因：fail2ban 之类的防护封了 IP，或者 sshd 限制了登录方式）。",
+                      "The server closed the connection during login (often fail2ban-style blocking, or sshd limiting login methods).")
+                : L.t("执行命令时连接断了。", "The connection dropped while running the command.")
+        } else if lower.contains("channelsetuprejected") || lower.contains("channelfailure") {
+            hint = L.t("登录成功了，但服务器不让执行命令（检查 sshd 的 ForceCommand 或 authorized_keys 里的 command= 限制）。",
+                       "Logged in, but the server won't run commands (check sshd ForceCommand or a command= restriction in authorized_keys).")
+        } else {
+            hint = stage == .connect ? L.t("连接或登录失败。", "Couldn't connect or log in.") : L.t("执行命令失败。", "Running the command failed.")
+        }
+        hint += "\n" + (stage == .connect ? L.t("阶段：连接/登录", "Step: connect/login") : L.t("阶段：执行命令", "Step: run command"))
+        return hint + "\n" + L.t("详情：", "Details: ") + raw
     }
 
     func close() async {
