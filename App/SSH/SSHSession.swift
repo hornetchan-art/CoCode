@@ -49,7 +49,7 @@ actor SSHSession {
             return try await attempt(command, input: input)
         } catch let error as SSHError {
             throw error // Host key or missing password: retrying won't help.
-        } catch {
+        } catch let first {
             // The connection may have gone stale while the app was in the background; retry once.
             try? await client?.close()
             client = nil
@@ -58,7 +58,13 @@ actor SSHSession {
             } catch let error as SSHError {
                 throw error
             } catch let staged as StagedError {
-                throw SSHError.connection(Self.explain(staged.underlying, stage: staged.stage, server: server))
+                var text = Self.explain(staged.underlying, stage: staged.stage, server: server)
+                if let earlier = first as? StagedError {
+                    text += "\n" + L.t("第一次尝试：", "First attempt: ")
+                        + (earlier.stage == .connect ? L.t("连接/登录", "connect/login") : L.t("执行命令", "run command"))
+                        + " · " + String(describing: earlier.underlying)
+                }
+                throw SSHError.connection(text)
             }
         }
     }
@@ -111,7 +117,8 @@ actor SSHSession {
             hint = stage == .connect
                 ? L.t("服务器在登录过程中断开了连接（常见原因：fail2ban 之类的防护封了 IP，或者 sshd 限制了登录方式）。",
                       "The server closed the connection during login (often fail2ban-style blocking, or sshd limiting login methods).")
-                : L.t("执行命令时连接断了。", "The connection dropped while running the command.")
+                : L.t("登录成功了，但服务器在执行命令时断开了连接。常见原因：服务器的 ~/.bashrc 或 /etc/profile 里有 exit、exec、自动启动 tmux/screen 之类的语句；或者 sshd 限制了执行命令。可以用别的 SSH App 登录后运行 tail -n 30 /var/log/auth.log（或 journalctl -u ssh -n 30）看原因。",
+                      "Logged in, but the server closed the connection while running the command. Common causes: exit, exec or auto-starting tmux/screen in ~/.bashrc or /etc/profile, or sshd restricting commands. Log in with another SSH app and run tail -n 30 /var/log/auth.log (or journalctl -u ssh -n 30) to see why.")
         } else if lower.contains("channelsetuprejected") || lower.contains("channelfailure") {
             hint = L.t("登录成功了，但服务器不让执行命令（检查 sshd 的 ForceCommand 或 authorized_keys 里的 command= 限制）。",
                        "Logged in, but the server won't run commands (check sshd ForceCommand or a command= restriction in authorized_keys).")

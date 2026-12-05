@@ -9,7 +9,13 @@ struct RemoteRunner {
     private static let runner = "python3 ~/.cocode/bin/cocode-run"
 
     func check() async throws -> ServerCheck {
-        try await call("version")
+        // A plain command first, so a broken SSH setup isn't mistaken for a CoCode problem.
+        let ping = try await session.run("echo cocode-ok")
+        guard ping.stdout.contains("cocode-ok") else {
+            throw SSHError.remote(L.t("登录成功，但最简单的命令 echo 都没有正常返回。", "Logged in, but even a plain echo didn't come back.")
+                                  + "\nexit \(ping.exitCode)\n" + String((ping.stdout + ping.stderr).prefix(600)))
+        }
+        return try await call("version")
     }
 
     func list() async throws -> [TaskSummary] {
