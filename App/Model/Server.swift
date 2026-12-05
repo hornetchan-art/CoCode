@@ -140,6 +140,8 @@ struct ServerCheck: Codable {
     var node: String?
     var npx: String?
     var apiKey: Bool
+    var baseUrl: String?
+    var model: String?
     var root: Bool
     var home: String
     var macBridge: Bool

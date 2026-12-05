@@ -19,6 +19,9 @@ in the app is ever interpreted by the shell):
   cocode-run delete <id>
   cocode-run ls <b64path>         directories under a path, for the folder picker
   cocode-run file <id> <name>     base64 of a file in files/ (screenshots)
+  cocode-run setenv [<b64json>]   base64 JSON on stdin (or as the argument); sets the
+                                  Claude Code settings in ~/.cocode/env
+                                  (secrets come on stdin so `ps` can't see them)
 
 Python 3.8+ standard library only.
 """
@@ -157,7 +160,9 @@ def cmd_version():
         "claudeVersion": claude_version,
         "node": which("node", env),
         "npx": which("npx", env),
-        "apiKey": bool(env.get("ANTHROPIC_API_KEY")),
+        "apiKey": bool(env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN")),
+        "baseUrl": env.get("ANTHROPIC_BASE_URL"),
+        "model": env.get("ANTHROPIC_MODEL"),
         "root": os.geteuid() == 0,
         "home": HOME,
         "macBridge": port_open(MAC_PORT),
@@ -487,6 +492,45 @@ def cmd_ls(arg):
          "git": os.path.isdir(os.path.join(path, ".git"))})
 
 
+ENV_KEYS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL")
+
+
+def cmd_setenv(arg=None):
+    """Updates the given keys in ~/.cocode/env; an empty value removes the key.
+    The base64 JSON comes on stdin (preferred, invisible to `ps`) or as an argument."""
+    if arg is None:
+        import select
+        ready, _, _ = select.select([sys.stdin], [], [], 10)
+        if not ready:
+            fail("no input on stdin")
+        arg = sys.stdin.readline().strip()
+    values = decode_arg(arg)
+    if not isinstance(values, dict) or any(k not in ENV_KEYS for k in values):
+        fail("bad keys")
+    for value in values.values():
+        if not isinstance(value, str) or "\n" in value or "\r" in value:
+            fail("bad value")
+    kept = []
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for raw in f:
+                key = raw.split("=", 1)[0].strip()
+                if key not in values:
+                    kept.append(raw.rstrip("\n"))
+    except OSError:
+        pass
+    for key, value in values.items():
+        if value.strip():
+            kept.append("%s=%s" % (key, value.strip()))
+    fd = os.open(ENV_FILE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(kept) + ("\n" if kept else ""))
+    os.replace(ENV_FILE + ".tmp", ENV_FILE)
+    os.chmod(ENV_FILE, 0o600)
+    env = load_env()
+    out({"ok": True, "set": sorted(k for k in ENV_KEYS if env.get(k))})
+
+
 def cmd_file(task_id, name):
     directory = os.path.join(task_dir(task_id), "files")
     path = os.path.realpath(os.path.join(directory, name))
@@ -506,7 +550,7 @@ def main():
         ("version", 0): cmd_version, ("start", 1): cmd_start, ("follow", 1): cmd_follow,
         ("_supervise", 1): cmd_supervise, ("poll", 2): cmd_poll, ("answer", 3): cmd_answer,
         ("stop", 1): cmd_stop, ("list", 0): cmd_list, ("delete", 1): cmd_delete,
-        ("ls", 1): cmd_ls, ("file", 2): cmd_file,
+        ("ls", 1): cmd_ls, ("file", 2): cmd_file, ("setenv", 0): cmd_setenv, ("setenv", 1): cmd_setenv,
     }
     if not args or (args[0], len(args) - 1) not in commands:
         fail("usage: cocode-run version|start|follow|poll|answer|stop|list|delete|ls|file", 2)

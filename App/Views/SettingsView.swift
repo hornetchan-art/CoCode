@@ -150,6 +150,7 @@ struct ServerEditor: View {
     @State private var status: String?
     @State private var output: String?
     @State private var working = false
+    @State private var claudeModel = ""
 
     var isNew: Bool { !tasks.servers.contains { $0.id == server.id } }
 
@@ -189,6 +190,22 @@ struct ServerEditor: View {
                         }
                         .frame(maxHeight: 260)
                     }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L.t("服务器上的 Claude Code 用哪个 Key", "Which key Claude Code on the server uses")).font(Theme.display(15))
+                        Text(L.t("可以直接用 App 里填的接口地址和 Key（存到服务器的 ~/.cocode/env，权限 600，只给 CoCode 启动的任务用）。也可以用 Claude 订阅：清除后在服务器上运行一次 claude 登录。",
+                                 "Use the base URL and key from this app (saved to ~/.cocode/env on the server, mode 600, used only by tasks CoCode starts). Or use a Claude subscription: clear them and run claude once on the server to sign in."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                        TextField(L.t("模型（可选，比如网关只认某些模型名时填）", "Model (optional, if your gateway only accepts certain names)"), text: $claudeModel)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().font(Theme.mono(13)).fieldStyle()
+                        HStack {
+                            Button(L.t("用 App 的 Key", "Use the app's key")) { Task { await useAppKey() } }
+                                .buttonStyle(PillButtonStyle(filled: true))
+                            Button(L.t("清除，改用订阅", "Clear, use subscription")) { Task { await clearKey() } }
+                                .buttonStyle(PillButtonStyle())
+                        }
+                        .disabled(working || server.host.isEmpty || server.user.isEmpty)
+                    }
+                    .padding(.top, 8)
                     Text(L.t("安装也可以自己在服务器上跑：", "Or install it yourself on the server:")).font(Theme.text(12.5)).foregroundStyle(Theme.haze)
                     Text(RemoteRunner.installCommand).font(Theme.mono(11)).foregroundStyle(Theme.haze).textSelection(.enabled)
                     if !isNew {
@@ -235,10 +252,52 @@ struct ServerEditor: View {
             let check = try await tasks.check(server)
             var lines: [String] = [L.t("连接成功。", "Connected.")]
             lines.append(check.claude != nil ? "Claude Code: \(check.claudeVersion ?? "✓")" : L.t("没找到 Claude Code，点“在服务器上安装”。", "Claude Code not found; tap Install on server."))
+            if check.apiKey {
+                lines.append(L.t("Claude Code 用 Key：\(check.baseUrl ?? "api.anthropic.com")", "Claude Code uses a key: \(check.baseUrl ?? "api.anthropic.com")")
+                    + (check.model.map { " · \($0)" } ?? ""))
+            } else {
+                lines.append(L.t("Claude Code 没配 Key：用订阅登录过就没问题，否则点下面的“用 App 的 Key”。", "No key set for Claude Code: fine if you signed in with a subscription, otherwise tap “Use the app's key” below."))
+            }
             lines.append(check.npx != nil ? L.t("Node.js：有（浏览器功能可用）", "Node.js: yes (browser features available)") : L.t("Node.js：没有（浏览器功能不可用）", "Node.js: missing (no browser features)"))
             if check.root { lines.append(L.t("你在用 root 登录：“全部放行”模式会被 Claude Code 拒绝，建议另建一个普通用户。", "You're logged in as root: Claude Code refuses Allow all mode; a regular user is better.")) }
             lines.append(check.macBridge ? L.t("Mac 浏览器桥接：已连上", "Mac bridge: connected") : L.t("Mac 浏览器桥接：没开", "Mac bridge: not running"))
             status = lines.joined(separator: "\n")
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func useAppKey() async {
+        guard let key = Keychain.string(for: AnthropicClient.keyAccount) else {
+            status = L.t("App 里还没填 Key，先在“设置 → Anthropic API”填好保存。", "No key in the app yet; save one under Settings → Anthropic API first.")
+            return
+        }
+        persist()
+        working = true
+        defer { working = false }
+        let base = AnthropicClient.normalize(UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey)).absoluteString
+        let model = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await tasks.setClaudeEnv(on: server, [
+                // Unset for the official API, so Claude Code uses its default.
+                "ANTHROPIC_BASE_URL": base == "https://api.anthropic.com" ? "" : base,
+                "ANTHROPIC_API_KEY": key,
+                "ANTHROPIC_AUTH_TOKEN": "",
+                "ANTHROPIC_MODEL": model,
+            ])
+            status = L.t("配好了：服务器上的 Claude Code 现在用 \(base)。新开的任务生效。", "Done: Claude Code on the server now uses \(base). Applies to new tasks.")
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func clearKey() async {
+        persist()
+        working = true
+        defer { working = false }
+        do {
+            try await tasks.setClaudeEnv(on: server, ["ANTHROPIC_BASE_URL": "", "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_MODEL": ""])
+            status = L.t("清除了。在服务器上运行一次 claude，用 Claude 订阅登录。", "Cleared. Run claude once on the server and sign in with your Claude subscription.")
         } catch {
             status = error.localizedDescription
         }
@@ -253,7 +312,7 @@ struct ServerEditor: View {
             let result = try await tasks.install(on: server)
             output = String(result.stdout.suffix(6000))
             status = result.exitCode == 0
-                ? L.t("装好了。还要在服务器上运行一次 claude 登录（或在 ~/.cocode/env 里写 ANTHROPIC_API_KEY）。", "Installed. Run claude once on the server to sign in (or put ANTHROPIC_API_KEY in ~/.cocode/env).")
+                ? L.t("装好了。再点下面的“用 App 的 Key”，或者在服务器上运行一次 claude 用订阅登录。", "Installed. Now tap “Use the app's key” below, or run claude once on the server to sign in with a subscription.")
                 : L.t("安装出错了，看下面的输出。需要 sudo 的步骤请在服务器上手动运行安装命令。", "The installer hit an error; see the output. For steps that need sudo, run the install command on the server yourself.")
         } catch {
             status = error.localizedDescription

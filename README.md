@@ -33,9 +33,10 @@ Use a regular user, not root. Claude Code refuses the "Allow all" mode as root.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/install.sh | bash
-claude        # sign in once (Claude subscription), or:
-echo 'ANTHROPIC_API_KEY=sk-ant-...' >> ~/.cocode/env
+claude        # sign in once with a Claude subscription
 ```
+
+To use an API key or a compatible gateway instead, open the server in the app and tap **Use the app's key**. It copies the app's base URL and key into `~/.cocode/env` on the server (mode 600) as `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`, which Claude Code reads. The key is sent over the SSH channel's stdin so it doesn't show up in the server's process list; if a server doesn't pass stdin through, the app falls back to a command argument, which is briefly visible to other users on the same server.
 
 The installer adds Claude Code, the CoCode scripts, and, for the VPS browser, Node.js and Chrome. Those last two need sudo. The app's server settings also have an "Install on server" button that runs the same command.
 

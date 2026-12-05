@@ -83,8 +83,8 @@ Done. Two things left:
 
 1. Sign Claude Code in once, on this server:
      claude
-   Pick your Claude subscription, or put an API key in ~/.cocode/env:
-     echo 'ANTHROPIC_API_KEY=sk-ant-...' >> ~/.cocode/env
+   with your Claude subscription. Or, to use an API key or gateway, open
+   this server in the CoCode app and tap "Use the app's key".
 
 2. In the CoCode app: Settings -> Servers -> add this server, copy the
    app's public key, and append it here:

@@ -57,6 +57,28 @@ struct RemoteRunner {
         return Data(base64Encoded: reply.data) ?? Data()
     }
 
+    /// Sets Claude Code's endpoint, key and model in ~/.cocode/env on the server.
+    /// The values travel on stdin. An empty value removes the setting.
+    func setEnv(_ values: [String: String]) async throws {
+        let payload = Self.encode(values.mapValues { JSONValue.string($0) })
+        var output: CommandOutput
+        do {
+            output = try await withTimeout(seconds: 20) { try await session.run(Self.runner + " setenv", input: payload + "\n") }
+        } catch {
+            output = CommandOutput(stdout: "", stderr: error.localizedDescription, exitCode: -1)
+        }
+        if output.exitCode != 0 || output.stdout.contains("no input on stdin") {
+            // Some servers don't pass stdin through; send it as an argument instead.
+            // It's visible in the process list for a moment, which only matters on shared servers.
+            output = try await session.run(Self.runner + " setenv " + payload)
+        }
+        let text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let remote = try? JSONDecoder().decode(RemoteError.self, from: Data(text.utf8)) { throw SSHError.remote(remote.error) }
+        guard output.exitCode == 0, (try? JSONDecoder().decode(OK.self, from: Data(text.utf8)))?.ok == true else {
+            throw SSHError.remote(output.stderr.isEmpty ? (text.isEmpty ? "exit \(output.exitCode)" : text) : output.stderr)
+        }
+    }
+
     /// Runs the installer and returns its output.
     func install() async throws -> CommandOutput {
         try await session.run(Self.installCommand + " 2>&1")
@@ -92,6 +114,19 @@ struct RemoteRunner {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
             throw SSHError.badReply(text.isEmpty ? output.stderr : text)
+        }
+    }
+
+    private func withTimeout<T: Sendable>(seconds: Double, _ body: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await body() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw SSHError.remote("timeout")
+            }
+            let value = try await group.next()!
+            group.cancelAll()
+            return value
         }
     }
 

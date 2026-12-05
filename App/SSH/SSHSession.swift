@@ -42,36 +42,50 @@ actor SSHSession {
         self.server = server
     }
 
-    func run(_ command: String) async throws -> CommandOutput {
+    /// Runs a command. `input` is written to its stdin (used for secrets, which
+    /// would otherwise show up in the server's process list).
+    func run(_ command: String, input: String? = nil) async throws -> CommandOutput {
         do {
-            return try await attempt(command)
+            return try await attempt(command, input: input)
         } catch let error as SSHError {
-            throw error
+            throw error // Host key or missing password: retrying won't help.
         } catch {
             // The connection may have gone stale while the app was in the background; retry once.
             try? await client?.close()
             client = nil
-            return try await attempt(command)
+            do {
+                return try await attempt(command, input: input)
+            } catch let error as SSHError {
+                throw error
+            } catch let staged as StagedError {
+                throw SSHError.connection(Self.explain(staged.underlying, stage: staged.stage, server: server))
+            }
         }
     }
 
     private enum Stage { case connect, exec }
 
-    private func attempt(_ command: String) async throws -> CommandOutput {
+    private struct StagedError: Error {
+        let stage: Stage
+        let underlying: Error
+    }
+
+    private func attempt(_ command: String, input: String?) async throws -> CommandOutput {
         let client: SSHClient
         do {
             client = try await connected()
         } catch let error as SSHError {
             throw error
         } catch {
-            throw SSHError.connection(Self.explain(error, stage: .connect, server: server))
+            throw StagedError(stage: .connect, underlying: error)
         }
         do {
+            if let input { return try await execute(command, input: input, on: client) }
             return try await execute(command, on: client)
         } catch {
             try? await client.close()
             self.client = nil
-            throw SSHError.connection(Self.explain(error, stage: .exec, server: server))
+            throw StagedError(stage: .exec, underlying: error)
         }
     }
 
@@ -141,6 +155,26 @@ actor SSHSession {
             }
             throw error
         }
+    }
+
+    private func execute(_ command: String, input: String, on client: SSHClient) async throws -> CommandOutput {
+        var stdout = ByteBuffer()
+        var stderr = ByteBuffer()
+        var exitCode = 0
+        do {
+            try await client.withExec(command) { inbound, outbound in
+                try await outbound.write(ByteBuffer(string: input))
+                for try await chunk in inbound {
+                    switch chunk {
+                    case var .stdout(buffer): stdout.writeBuffer(&buffer)
+                    case var .stderr(buffer): stderr.writeBuffer(&buffer)
+                    }
+                }
+            }
+        } catch let failed as SSHClient.CommandFailed {
+            exitCode = failed.exitCode
+        }
+        return CommandOutput(stdout: String(buffer: stdout), stderr: String(buffer: stderr), exitCode: exitCode)
     }
 
     private func execute(_ command: String, on client: SSHClient) async throws -> CommandOutput {

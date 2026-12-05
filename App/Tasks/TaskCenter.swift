@@ -95,6 +95,10 @@ final class TaskCenter: ObservableObject {
         return try await runner.check()
     }
 
+    func setClaudeEnv(on server: Server, _ values: [String: String]) async throws {
+        try await runner(for: server).setEnv(values)
+    }
+
     func install(on server: Server) async throws -> CommandOutput {
         let runner = runner(for: server)
         defer { Task { await recordHostKey(for: server) } }
