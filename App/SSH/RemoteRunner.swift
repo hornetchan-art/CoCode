@@ -33,6 +33,23 @@ struct RemoteRunner {
         }
     }
 
+    /// cocode-run version this app needs (server/cocode-run VERSION).
+    static let requiredVersion = 2
+    private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
+
+    /// Replaces ~/.cocode/bin's scripts with the current ones from GitHub. Fast; leaves
+    /// Claude Code, settings and tasks alone.
+    func updateScripts() async throws {
+        let fetch = { (name: String) in
+            "{ command -v curl >/dev/null && curl -fsSL --retry 2 \(Self.rawBase)\(name) || wget -qO- \(Self.rawBase)\(name); } > ~/.cocode/bin/\(name).tmp && mv ~/.cocode/bin/\(name).tmp ~/.cocode/bin/\(name) && chmod 755 ~/.cocode/bin/\(name)"
+        }
+        let script = "mkdir -p ~/.cocode/bin && " + fetch("cocode-run") + " && " + fetch("cocode-approve") + " && echo scripts-updated"
+        let output = try await session.run(script)
+        guard output.stdout.contains("scripts-updated") else {
+            throw SSHError.remote(L.t("更新 CoCode 脚本失败：", "Couldn't update CoCode's scripts: ") + (output.stderr + output.stdout).prefix(400))
+        }
+    }
+
     func check() async throws -> ServerCheck {
         // A plain command first, so a broken SSH setup isn't mistaken for a CoCode problem.
         let ping = try await session.run("echo cocode-ok")
@@ -91,6 +108,16 @@ struct RemoteRunner {
     /// Sets Claude Code's endpoint, key and model in ~/.cocode/env on the server.
     /// The values travel on stdin. An empty value removes the setting.
     func setEnv(_ values: [String: String]) async throws {
+        do {
+            try await setEnvOnce(values)
+        } catch SSHError.remote(let message) where message == "bad keys" {
+            // An older cocode-run that doesn't know the model keys yet.
+            try await updateScripts()
+            try await setEnvOnce(values)
+        }
+    }
+
+    private func setEnvOnce(_ values: [String: String]) async throws {
         let payload = Self.encode(values.mapValues { JSONValue.string($0) })
         var output: CommandOutput
         do {

@@ -35,7 +35,8 @@ import subprocess
 import sys
 import time
 
-VERSION = 1
+# Bump when the app depends on a change here; the app updates older copies.
+VERSION = 2
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")

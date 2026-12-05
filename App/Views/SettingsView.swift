@@ -391,6 +391,9 @@ struct ServerEditor: View {
 
     private func describe(_ check: ServerCheck) -> String {
             var lines: [String] = [L.t("连接成功。", "Connected.")]
+            if check.version < RemoteRunner.requiredVersion {
+                lines.append(L.t("CoCode 脚本是旧版（\(check.version)），点“一键设置”会自动更新。", "CoCode's scripts are old (v\(check.version)); Set up updates them."))
+            }
             lines.append(check.claude != nil ? "Claude Code: \(check.claudeVersion ?? "✓")" : L.t("没找到 Claude Code，点“在服务器上安装”。", "Claude Code not found; tap Install on server."))
             if check.apiKey {
                 lines.append(L.t("Claude Code 用 Key：\(check.baseUrl ?? "api.anthropic.com")", "Claude Code uses a key: \(check.baseUrl ?? "api.anthropic.com")")
@@ -533,7 +536,18 @@ struct ServerEditor: View {
         if skipIfReady, let check = try? await tasks.check(server), check.claude != nil {
             let major = Int((check.nodeVersion ?? "").dropFirst().split(separator: ".").first ?? "") ?? 0
             if check.npx != nil, major >= 24 {
-                set(i, .skipped, L.t("已经装好了", "Already installed"))
+                // Claude Code is there; still refresh CoCode's own scripts if they're older than the app.
+                if check.version < RemoteRunner.requiredVersion {
+                    do {
+                        try await tasks.updateScripts(on: server)
+                        set(i, .done, L.t("已经装好了；CoCode 脚本更新到了新版", "Already installed; CoCode's scripts updated"))
+                    } catch {
+                        set(i, .failed, error.localizedDescription)
+                        return false
+                    }
+                } else {
+                    set(i, .skipped, L.t("已经装好了", "Already installed"))
+                }
                 return true
             }
         }
