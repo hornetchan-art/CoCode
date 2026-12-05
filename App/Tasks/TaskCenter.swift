@@ -95,6 +95,19 @@ final class TaskCenter: ObservableObject {
         return try await runner.check()
     }
 
+    func ping(_ server: Server) async throws {
+        try await runner(for: server).ping()
+        await recordHostKey(for: server)
+    }
+
+    func startInstall(on server: Server) async throws {
+        try await runner(for: server).startInstall()
+    }
+
+    func installProgress(on server: Server) async throws -> RemoteRunner.InstallProgress {
+        try await runner(for: server).installProgress()
+    }
+
     func setClaudeEnv(on server: Server, _ values: [String: String]) async throws {
         try await runner(for: server).setEnv(values)
     }

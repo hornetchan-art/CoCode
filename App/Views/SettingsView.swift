@@ -181,6 +181,8 @@ struct ServerEditor: View {
     @State private var output: String?
     @State private var working = false
     @State private var claudeModel = ""
+    @State private var steps: [SetupStep] = []
+    @State private var installLog: String?
 
     var isNew: Bool { !tasks.servers.contains { $0.id == server.id } }
 
@@ -207,11 +209,52 @@ struct ServerEditor: View {
                         Button(L.t("忘记主机密钥", "Forget host key")) { tasks.forgetHostKey(server.id); server.hostKey = nil }
                             .buttonStyle(PillButtonStyle())
                     }
-                    HStack {
-                        Button(L.t("测试连接", "Test connection")) { Task { await test() } }.buttonStyle(PillButtonStyle(filled: true))
-                        Button(L.t("在服务器上安装", "Install on server")) { Task { await install() } }.buttonStyle(PillButtonStyle())
+                    Button {
+                        Task { await setup() }
+                    } label: {
+                        Text(working ? L.t("设置中…", "Setting up…") : L.t("一键设置", "Set up"))
+                            .font(Theme.display(16)).frame(maxWidth: .infinity).frame(height: 46)
+                            .foregroundStyle(Theme.page).background(Capsule().fill(Theme.ink))
                     }
+                    .buttonStyle(.plain)
                     .disabled(working || server.host.isEmpty || server.user.isEmpty)
+                    Text(L.t("连上服务器 → 没装就装 Claude Code 和 Node 24（在服务器后台装，关掉 App 也会继续）→ 把 App 的接口地址和 Key 配给 Claude Code → 检查一遍。",
+                             "Connects → installs Claude Code and Node 24 if missing (runs in the background on the server, keeps going if you close the app) → gives Claude Code the app's base URL and key → checks everything."))
+                        .font(Theme.text(12)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                    if !steps.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(steps) { step in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Image(systemName: step.icon).foregroundStyle(step.color).frame(width: 16)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(step.title).font(Theme.text(14, .medium))
+                                        if let detail = step.detail {
+                                            Text(detail).font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.wash))
+                    }
+                    if let installLog, !installLog.isEmpty {
+                        ScrollView {
+                            Text(installLog).font(Theme.mono(10.5)).foregroundStyle(Theme.haze).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 180)
+                        .defaultScrollAnchor(.bottom)
+                    }
+                    DisclosureGroup(L.t("单独操作", "Individual steps")) {
+                        HStack {
+                            Button(L.t("测试连接", "Test connection")) { Task { await test() } }.buttonStyle(PillButtonStyle())
+                            Button(L.t("在服务器上安装", "Install on server")) { Task { await install() } }.buttonStyle(PillButtonStyle())
+                        }
+                        .disabled(working || server.host.isEmpty || server.user.isEmpty)
+                        .padding(.top, 6)
+                    }
+                    .font(Theme.text(13)).tint(Theme.haze)
                     if working { ProgressView().tint(Theme.ink) }
                     if let status { Text(status).font(Theme.text(13.5)).fixedSize(horizontal: false, vertical: true) }
                     if let output {
@@ -280,6 +323,13 @@ struct ServerEditor: View {
         output = nil
         do {
             let check = try await tasks.check(server)
+            status = describe(check)
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func describe(_ check: ServerCheck) -> String {
             var lines: [String] = [L.t("连接成功。", "Connected.")]
             lines.append(check.claude != nil ? "Claude Code: \(check.claudeVersion ?? "✓")" : L.t("没找到 Claude Code，点“在服务器上安装”。", "Claude Code not found; tap Install on server."))
             if check.apiKey {
@@ -298,9 +348,104 @@ struct ServerEditor: View {
             }
             if check.root { lines.append(L.t("你在用 root 登录：“全部放行”模式会被 Claude Code 拒绝，建议另建一个普通用户。", "You're logged in as root: Claude Code refuses Allow all mode; a regular user is better.")) }
             lines.append(check.macBridge ? L.t("Mac 浏览器桥接：已连上", "Mac bridge: connected") : L.t("Mac 浏览器桥接：没开", "Mac bridge: not running"))
-            status = lines.joined(separator: "\n")
+            return lines.joined(separator: "\n")
+    }
+
+    /// Starts (or rejoins) the background installer and follows its log. Returns the exit code.
+    private func runInstall() async throws -> Int {
+        try await tasks.startInstall(on: server)
+        while true {
+            try await Task.sleep(nanoseconds: 2_500_000_000)
+            let progress: RemoteRunner.InstallProgress
+            do {
+                progress = try await tasks.installProgress(on: server)
+            } catch {
+                // The app was suspended or the network blinked; the install continues on the server.
+                continue
+            }
+            installLog = progress.log
+            if !progress.running {
+                return progress.exitCode ?? -1
+            }
+        }
+    }
+
+    private func set(_ index: Int, _ state: SetupStep.State, _ detail: String? = nil) {
+        guard steps.indices.contains(index) else { return }
+        steps[index].state = state
+        steps[index].detail = detail
+    }
+
+    private func setup() async {
+        persist()
+        working = true
+        status = nil
+        installLog = nil
+        let background = UIApplication.shared.beginBackgroundTask(withName: "CoCode setup", expirationHandler: nil)
+        defer {
+            working = false
+            UIApplication.shared.endBackgroundTask(background)
+        }
+        steps = [
+            SetupStep(title: L.t("连接服务器", "Connect")),
+            SetupStep(title: L.t("安装 Claude Code 和 Node 24", "Install Claude Code and Node 24")),
+            SetupStep(title: L.t("给 Claude Code 配 Key", "Give Claude Code a key")),
+            SetupStep(title: L.t("检查", "Check")),
+        ]
+
+        set(0, .running)
+        do {
+            try await tasks.ping(server)
+            set(0, .done)
         } catch {
-            status = error.localizedDescription
+            set(0, .failed, error.localizedDescription)
+            return
+        }
+
+        set(1, .running)
+        let before = try? await tasks.check(server)
+        let major = Int((before?.nodeVersion ?? "").dropFirst().split(separator: ".").first ?? "") ?? 0
+        if let before, before.claude != nil, before.npx != nil, major >= 24 {
+            set(1, .skipped, L.t("已经装好了", "Already installed"))
+        } else {
+            set(1, .running, L.t("在服务器后台安装中，几分钟。关掉 App 也会继续；再打开这里点“一键设置”会接着看进度。",
+                                 "Installing in the background on the server, a few minutes. It keeps going if you close the app; tap Set up again to follow it."))
+            do {
+                let code = try await runInstall()
+                if code == 0 { set(1, .done) } else {
+                    set(1, .failed, L.t("安装出错（退出码 \(code)），看下面的日志。", "Install failed (exit \(code)); see the log below."))
+                    return
+                }
+            } catch {
+                set(1, .failed, error.localizedDescription)
+                return
+            }
+        }
+
+        set(2, .running)
+        if let key = Keychain.string(for: AnthropicClient.keyAccount) {
+            let base = AnthropicClient.normalize(UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey)).absoluteString
+            let model = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                try await tasks.setClaudeEnv(on: server, [
+                    "ANTHROPIC_BASE_URL": base == "https://api.anthropic.com" ? "" : base,
+                    "ANTHROPIC_API_KEY": key, "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_MODEL": model,
+                ])
+                set(2, .done, base)
+            } catch {
+                set(2, .failed, error.localizedDescription)
+                return
+            }
+        } else {
+            set(2, .skipped, L.t("App 里没填 Key。用 Claude 订阅的话，在服务器上运行一次 claude 登录。", "No key in the app. With a Claude subscription, run claude once on the server to sign in."))
+        }
+
+        set(3, .running)
+        do {
+            let check = try await tasks.check(server)
+            set(3, check.claude != nil ? .done : .failed, describe(check))
+        } catch {
+            set(3, .failed, error.localizedDescription)
         }
     }
 
@@ -344,13 +489,12 @@ struct ServerEditor: View {
         persist()
         working = true
         defer { working = false }
-        status = L.t("正在安装，可能要几分钟…", "Installing, this can take a few minutes…")
+        status = L.t("正在服务器后台安装，可能要几分钟。关掉 App 也会继续，回来再打开这里能看到进度。", "Installing in the background on the server; this can take a few minutes. It keeps going if you close the app; come back here to see progress.")
         do {
-            let result = try await tasks.install(on: server)
-            output = String(result.stdout.suffix(6000))
-            status = result.exitCode == 0
+            let code = try await runInstall()
+            status = code == 0
                 ? L.t("装好了。再点下面的“用 App 的 Key”，或者在服务器上运行一次 claude 用订阅登录。", "Installed. Now tap “Use the app's key” below, or run claude once on the server to sign in with a subscription.")
-                : L.t("安装出错了，看下面的输出。需要 sudo 的步骤请在服务器上手动运行安装命令。", "The installer hit an error; see the output. For steps that need sudo, run the install command on the server yourself.")
+                : L.t("安装出错了（退出码 \(code)），看上面的安装日志。", "The installer failed (exit \(code)); see the install log above.")
         } catch {
             status = error.localizedDescription
         }
@@ -360,6 +504,34 @@ struct ServerEditor: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(Theme.text(12.5)).foregroundStyle(Theme.haze)
             TextField("", text: text).keyboardType(keyboard).textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
+        }
+    }
+}
+
+
+struct SetupStep: Identifiable {
+    enum State { case pending, running, done, skipped, failed }
+    let id = UUID()
+    var title: String
+    var state: State = .pending
+    var detail: String?
+
+    var icon: String {
+        switch state {
+        case .pending: return "circle"
+        case .running: return "arrow.triangle.2.circlepath"
+        case .done: return "checkmark.circle.fill"
+        case .skipped: return "minus.circle"
+        case .failed: return "xmark.circle.fill"
+        }
+    }
+
+    var color: Color {
+        switch state {
+        case .done: return Theme.ink
+        case .failed: return Theme.pink
+        case .running: return Theme.yellow
+        default: return Theme.haze
         }
     }
 }

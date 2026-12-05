@@ -8,6 +8,15 @@ struct RemoteRunner {
     static let installCommand = "curl -fsSL https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/install.sh | bash"
     private static let runner = "python3 ~/.cocode/bin/cocode-run"
 
+    /// Logs in and runs `echo`; true if the server answered.
+    func ping() async throws {
+        let ping = try await session.run("echo cocode-ok")
+        guard ping.stdout.contains("cocode-ok") else {
+            throw SSHError.remote(L.t("登录成功，但最简单的命令 echo 都没有正常返回。", "Logged in, but even a plain echo didn't come back.")
+                                  + "\nexit \(ping.exitCode)\n" + String((ping.stdout + ping.stderr).prefix(600)))
+        }
+    }
+
     func check() async throws -> ServerCheck {
         // A plain command first, so a broken SSH setup isn't mistaken for a CoCode problem.
         let ping = try await session.run("echo cocode-ok")
@@ -85,9 +94,49 @@ struct RemoteRunner {
         }
     }
 
-    /// Runs the installer and returns its output.
+    /// Runs the installer and returns its output (blocks until done).
     func install() async throws -> CommandOutput {
         try await session.run(Self.installCommand + " 2>&1")
+    }
+
+    struct InstallProgress {
+        var running: Bool
+        var exitCode: Int?
+        var log: String
+    }
+
+    /// Starts the installer detached on the server, so it keeps going when the
+    /// app is closed or the connection drops. Does nothing if it's already running.
+    /// Plain shell only: CoCode's own scripts may not exist yet.
+    func startInstall() async throws {
+        let script = """
+        mkdir -p ~/.cocode && cd ~/.cocode && \
+        if [ -f install.pid ] && kill -0 "$(cat install.pid)" 2>/dev/null; then echo already; else \
+        rm -f install.status; \
+        nohup sh -c '\(Self.installCommand); echo $? > ~/.cocode/install.status' > install.log 2>&1 < /dev/null & \
+        echo $! > install.pid; echo started; fi
+        """
+        let output = try await session.run(script)
+        guard output.stdout.contains("started") || output.stdout.contains("already") else {
+            throw SSHError.remote(output.stderr.isEmpty ? output.stdout : output.stderr)
+        }
+    }
+
+    func installProgress() async throws -> InstallProgress {
+        let script = """
+        cd ~/.cocode 2>/dev/null || { echo NONE; exit 0; }; \
+        if [ -f install.pid ] && kill -0 "$(cat install.pid)" 2>/dev/null; then echo RUNNING; else echo STOPPED; fi; \
+        echo "STATUS:$(cat install.status 2>/dev/null)"; tail -c 3000 install.log 2>/dev/null
+        """
+        let output = try await session.run(script).stdout
+        var lines = output.components(separatedBy: "\n")
+        let state = lines.isEmpty ? "NONE" : lines.removeFirst()
+        if state == "NONE" { return InstallProgress(running: false, exitCode: nil, log: "") }
+        let status = lines.isEmpty ? "" : lines.removeFirst()
+        let code = Int(status.replacingOccurrences(of: "STATUS:", with: "").trimmingCharacters(in: .whitespaces))
+        // Strip the installer's terminal colors.
+        let log = lines.joined(separator: "\n").replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        return InstallProgress(running: state == "RUNNING", exitCode: code, log: log)
     }
 
     // MARK: - Plumbing
