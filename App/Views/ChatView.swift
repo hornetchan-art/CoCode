@@ -223,11 +223,6 @@ struct ChatView: View {
 
     private var conversationMenu: some View {
         Menu {
-            if !chat.models.isEmpty {
-                Picker(L.t("模型", "Model"), selection: $chat.model) {
-                    ForEach(chat.models) { Text($0.name).tag($0.id) }
-                }
-            }
             Section(L.t("对话", "Chats")) {
                 ForEach(chat.conversations.prefix(30)) { conversation in
                     Button {
