@@ -38,7 +38,9 @@ claude        # sign in once with a Claude subscription
 
 To use an API key or a compatible gateway instead, open the server in the app and tap **Use the app's key**. It copies the app's base URL and key into `~/.cocode/env` on the server (mode 600) as `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`, which Claude Code reads. The key is sent over the SSH channel's stdin so it doesn't show up in the server's process list; if a server doesn't pass stdin through, the app falls back to a command argument, which is briefly visible to other users on the same server.
 
-The installer adds Claude Code, the CoCode scripts, and, for the VPS browser, Node.js and Chrome. Those last two need sudo. The app's server settings also have an "Install on server" button that runs the same command.
+The installer adds Claude Code and the CoCode scripts. With root or passwordless sudo it also adds curl and python3 if missing, a 2 GB swap file on machines with under 2 GB of memory and no swap, Node.js 24, and Chrome for the VPS browser (skipped under 1.5 GB of memory; `COCODE_CHROME=1` forces it). If the official Claude Code installer fails or takes over 5 minutes, it falls back to npm.
+
+Easier: add the server in the app and tap **Set up**. Logged in as root, it installs the system parts, creates a regular user `cocode` with the phone's key, switches to it, and installs Claude Code there. The install runs in the background on the server, so closing the app doesn't stop it. If a step fails, ask the chat to finish the setup; it can run commands on the server with your approval. The app's server settings also have an "Install on server" button that runs the same command.
 
 Then in the app go to Settings, copy the phone's SSH public key, and add it on the VPS:
 

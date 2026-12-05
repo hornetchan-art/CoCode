@@ -118,8 +118,8 @@ final class TaskCenter: ObservableObject {
         try await runner(for: server).createUser(name, publicKey: SSHKeys.publicKeyLine)
     }
 
-    func startInstall(on server: Server) async throws {
-        try await runner(for: server).startInstall()
+    func startInstall(on server: Server, systemOnly: Bool = false) async throws {
+        try await runner(for: server).startInstall(systemOnly: systemOnly)
     }
 
     func installProgress(on server: Server) async throws -> RemoteRunner.InstallProgress {

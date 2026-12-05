@@ -412,8 +412,11 @@ struct ServerEditor: View {
     }
 
     /// Starts (or rejoins) the background installer and follows its log. Returns the exit code.
-    private func runInstall() async throws -> Int {
-        try await tasks.startInstall(on: server)
+    /// -2 means it stopped making progress.
+    private func runInstall(systemOnly: Bool = false) async throws -> Int {
+        try await tasks.startInstall(on: server, systemOnly: systemOnly)
+        var lastLog = ""
+        var lastChange = Date()
         while true {
             try await Task.sleep(nanoseconds: 2_500_000_000)
             let progress: RemoteRunner.InstallProgress
@@ -426,6 +429,13 @@ struct ServerEditor: View {
             installLog = progress.log
             if !progress.running {
                 return progress.exitCode ?? -1
+            }
+            if progress.log != lastLog {
+                lastLog = progress.log
+                lastChange = Date()
+            } else if Date().timeIntervalSince(lastChange) > 20 * 60 {
+                // The installer's own steps time out sooner; this is a last resort.
+                return -2
             }
         }
     }
@@ -469,7 +479,7 @@ struct ServerEditor: View {
         // move to a regular user, because Claude Code refuses "allow everything" as root.
         if server.user == "root" {
             i = step(L.t("用 root 安装系统组件（Node 24、Chrome）", "Install system parts as root (Node 24, Chrome)"))
-            guard await installStep(i, skipIfReady: false) else { return }
+            guard await installStep(i, skipIfReady: false, systemOnly: true) else { return }
 
             i = step(L.t("创建普通用户 \(Self.regularUser)", "Create regular user \(Self.regularUser)"))
             set(i, .running)
@@ -518,7 +528,7 @@ struct ServerEditor: View {
 
     /// Runs (or rejoins) the background installer for the current login.
     /// With skipIfReady, skips when Claude Code and Node 24 are already there.
-    private func installStep(_ i: Int, skipIfReady: Bool) async -> Bool {
+    private func installStep(_ i: Int, skipIfReady: Bool, systemOnly: Bool = false) async -> Bool {
         set(i, .running)
         if skipIfReady, let check = try? await tasks.check(server), check.claude != nil {
             let major = Int((check.nodeVersion ?? "").dropFirst().split(separator: ".").first ?? "") ?? 0
@@ -530,12 +540,16 @@ struct ServerEditor: View {
         set(i, .running, L.t("在服务器后台安装中，几分钟。关掉 App 也会继续；回来再点“一键设置”会接着看进度。",
                              "Installing in the background on the server, a few minutes. It keeps going if you close the app; tap Set up again to follow it."))
         do {
-            let code = try await runInstall()
+            let code = try await runInstall(systemOnly: systemOnly)
             if code == 0 {
                 set(i, .done)
                 return true
             }
-            set(i, .failed, L.t("安装出错（退出码 \(code)），看下面的日志。", "Install failed (exit \(code)); see the log below."))
+            let tip = L.t("可以在“对话”里让 AI 接着排查：把这段日志的最后几行发给它，或者直接说“帮我把服务器配好”。",
+                          "You can have the chat finish it: tell it \"set up my server\" and it will look into this.")
+            set(i, .failed, (code == -2
+                ? L.t("安装 20 分钟没有新进展，可能卡住了。", "The install made no progress for 20 minutes; it may be stuck.")
+                : L.t("安装出错（退出码 \(code)），看下面的日志。", "Install failed (exit \(code)); see the log below.")) + "\n" + tip)
         } catch {
             set(i, .failed, error.localizedDescription)
         }

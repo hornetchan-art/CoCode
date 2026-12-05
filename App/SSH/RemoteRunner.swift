@@ -5,7 +5,14 @@ import Foundation
 struct RemoteRunner {
     let session: SSHSession
 
-    static let installCommand = "curl -fsSL https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/install.sh | bash"
+    static let installURL = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/install.sh"
+    static let installCommand = "curl -fsSL \(installURL) | bash"
+
+    /// The installer pipeline used by Set up: works with curl or wget, optionally system parts only.
+    static func installPipeline(systemOnly: Bool) -> String {
+        let fetch = "{ command -v curl >/dev/null && curl -fsSL --retry 2 \(installURL) || wget -qO- \(installURL); }"
+        return fetch + " | " + (systemOnly ? "COCODE_SYSTEM_ONLY=1 " : "") + "bash"
+    }
     private static let runner = "python3 ~/.cocode/bin/cocode-run"
 
     /// Runs a shell command for the chat assistant. The script travels as base64
@@ -144,12 +151,12 @@ struct RemoteRunner {
     /// Starts the installer detached on the server, so it keeps going when the
     /// app is closed or the connection drops. Does nothing if it's already running.
     /// Plain shell only: CoCode's own scripts may not exist yet.
-    func startInstall() async throws {
+    func startInstall(systemOnly: Bool = false) async throws {
         let script = """
         mkdir -p ~/.cocode && cd ~/.cocode && \
         if [ -f install.pid ] && kill -0 "$(cat install.pid)" 2>/dev/null; then echo already; else \
         rm -f install.status; \
-        nohup sh -c '\(Self.installCommand); echo $? > ~/.cocode/install.status' > install.log 2>&1 < /dev/null & \
+        nohup sh -c '\(Self.installPipeline(systemOnly: systemOnly)); echo $? > ~/.cocode/install.status' > install.log 2>&1 < /dev/null & \
         echo $! > install.pid; echo started; fi
         """
         let output = try await session.run(script)
