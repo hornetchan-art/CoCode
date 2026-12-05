@@ -17,7 +17,7 @@ jobs:
   server:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check server scripts
         run: |
           python3 -m py_compile server/cocode-run server/cocode-approve
@@ -29,13 +29,13 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Show Xcode
         run: xcodebuild -version
 
       - name: Cache Swift packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/SourcePackages
           key: spm-${{ hashFiles('project.yml') }}
@@ -70,7 +70,7 @@ jobs:
           ls -lh "$RUNNER_TEMP/CoCode.ipa"
 
       - name: Upload IPA
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: CoCode-${{ github.run_number }}
           path: ${{ runner.temp }}/CoCode.ipa
