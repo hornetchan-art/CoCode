@@ -6,9 +6,14 @@ import UIKit
 @MainActor
 final class ChatEngine: ObservableObject {
     @Published private(set) var conversations: [Conversation] = []
-    @Published var currentID: UUID?
+    @Published var currentID: UUID? {
+        didSet { refreshContextTokens() }
+    }
     @Published private(set) var streamingText = ""
     @Published private(set) var busy = false
+    @Published private(set) var compacting = false
+    /// Estimated tokens the current chat sends, refreshed when it changes.
+    @Published private(set) var contextTokens = 0
     @Published var error: String?
     /// A step waiting for the user's OK.
     @Published private(set) var pendingApproval: ApprovalPrompt?
@@ -32,13 +37,15 @@ final class ChatEngine: ObservableObject {
         conversations = (Persistence.load([Conversation].self, from: "conversations.json") ?? [])
             .sorted { $0.updated > $1.updated }
         currentID = conversations.first?.id
+        refreshContextTokens()
     }
 
     var current: Conversation? { conversations.first { $0.id == currentID } }
 
     func newConversation() {
         if let current, current.messages.isEmpty { return }
-        let conversation = Conversation(model: model.isEmpty ? nil : model)
+        var conversation = Conversation()
+        conversation.model = model.isEmpty ? nil : model
         conversations.insert(conversation, at: 0)
         currentID = conversation.id
     }
@@ -86,6 +93,52 @@ final class ChatEngine: ObservableObject {
         running = Task { await respond(in: id) }
     }
 
+    /// Summarizes the older part of the current chat now.
+    func compactNow() {
+        guard !busy, let id = currentID else { return }
+        running = Task {
+            guard let client = AnthropicClient() else { error = AnthropicError.noKey.localizedDescription; return }
+            busy = true
+            defer { busy = false; save() }
+            let done = await compact(id, client: client, force: true)
+            if !done { error = L.t("现在还没有可以压缩的内容（至少要有两轮对话）。", "Nothing to compact yet (needs at least two exchanges).") }
+        }
+    }
+
+    /// Replaces older messages with a summary when the history nears the
+    /// context limit (or when forced). Returns true if it summarized.
+    @discardableResult
+    private func compact(_ id: UUID, client: AnthropicClient, force: Bool) async -> Bool {
+        guard let conversation = conversations.first(where: { $0.id == id }) else { return false }
+        let limit = ContextLimit.current.tokens
+        if !force, conversation.estimatedTokens() < limit * 6 / 10 { return false }
+        guard let cut = conversation.compactionCut() else { return false }
+        compacting = true
+        defer { compacting = false }
+        var prompt = """
+        Summarize this conversation between a user and an assistant (which has browser and VPS tools) so it can \
+        continue without the original messages. Keep: what the user wants, decisions and preferences, facts and \
+        numbers found, URLs and page states, VPS task ids and folders, what was done, and what is still open. \
+        Write it in the conversation's language. Be complete but compact; no preamble.
+        """
+        if let previous = conversation.summary { prompt += "\n\nSummary of the part before this:\n\(previous)" }
+        prompt += "\n\nConversation:\n" + conversation.transcript(from: conversation.summaryUpTo, to: cut)
+        do {
+            let turn = try await client.stream(model: model, system: "You write faithful, compact conversation summaries.",
+                                               messages: [["role": "user", "content": .string(prompt)]], tools: [],
+                                               maxTokens: 4000) { _ in }
+            let text = turn.content.compactMap { $0["text"]?.stringValue }.joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return false }
+            mutate(id) { $0.summary = text; $0.summaryUpTo = cut }
+            return true
+        } catch {
+            // Not fatal: the turn still goes out, just longer.
+            self.error = L.t("压缩上下文失败：", "Couldn't compact the context: ") + error.localizedDescription
+            return false
+        }
+    }
+
     func cancel() {
         running?.cancel()
         answer(false)
@@ -128,6 +181,7 @@ final class ChatEngine: ObservableObject {
         let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0) ?? false })
 
         for _ in 0 ..< Self.maxRounds {
+            await compact(id, client: client, force: false)
             guard let conversation = conversations.first(where: { $0.id == id }) else { return }
             streamingText = ""
             let reply: AssistantTurn
@@ -182,6 +236,11 @@ final class ChatEngine: ObservableObject {
 
     private func save() {
         Persistence.save(conversations, to: "conversations.json")
+        refreshContextTokens()
+    }
+
+    private func refreshContextTokens() {
+        contextTokens = current?.estimatedTokens() ?? 0
     }
 
     /// Downscaled to 1568 px on the long side, the size Claude reads images at.

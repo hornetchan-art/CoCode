@@ -24,6 +24,29 @@ enum BrowserConfirm: String, CaseIterable, Identifiable {
     }
 }
 
+/// How large the model's context window is assumed to be. Gateways don't
+/// report it, so the user picks; compaction starts at 60%.
+enum ContextLimit: Int, CaseIterable, Identifiable {
+    case k32 = 32000, k128 = 128_000, k200 = 200_000, m1 = 1_000_000
+
+    var id: Int { rawValue }
+    var tokens: Int { rawValue }
+    static let key = "contextLimit"
+
+    static var current: ContextLimit {
+        ContextLimit(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .k128
+    }
+
+    var title: String {
+        switch self {
+        case .k32: return "32K"
+        case .k128: return "128K"
+        case .k200: return "200K"
+        case .m1: return "1M"
+        }
+    }
+}
+
 /// A question shown in the chat: may the assistant do this?
 struct ApprovalPrompt: Identifiable {
     let id = UUID()

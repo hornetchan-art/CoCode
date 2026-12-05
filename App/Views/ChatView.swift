@@ -54,7 +54,7 @@ struct ChatView: View {
                     } else if chat.busy {
                         HStack(spacing: 8) {
                             StatusDot(busy: true)
-                            Text(browser.activity ?? L.t("思考中", "Thinking")).font(Theme.text(13)).foregroundStyle(Theme.haze)
+                            Text(chat.compacting ? L.t("正在压缩上下文", "Compacting context") : (browser.activity ?? L.t("思考中", "Thinking"))).font(Theme.text(13)).foregroundStyle(Theme.haze)
                         }
                         .id("busy")
                     }
@@ -73,7 +73,7 @@ struct ChatView: View {
         }
     }
 
-    private var rows: [ChatRow] { ChatRow.rows(for: chat.current?.messages ?? []) }
+    private var rows: [ChatRow] { chat.current.map(ChatRow.rows(for:)) ?? [] }
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -114,6 +114,13 @@ struct ChatView: View {
             }
         case let .assistant(_, text):
             MarkdownText(text: text)
+        case let .marker(_, text):
+            HStack(spacing: 8) {
+                Rectangle().fill(Theme.faint).frame(height: 1)
+                Text(text).font(Theme.text(11.5)).foregroundStyle(Theme.haze).multilineTextAlignment(.center).layoutPriority(1)
+                Rectangle().fill(Theme.faint).frame(height: 1)
+            }
+            .padding(.vertical, 4)
         case let .tool(_, name, summary, result, isError, image):
             ToolRow(name: name, summary: summary, result: result, isError: isError, image: image) {
                 if name.hasPrefix("browser_") { tab = .browser } else if name.hasPrefix("vps_") { tab = .tasks }
@@ -140,6 +147,13 @@ struct ChatView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(chat.model.isEmpty ? Theme.yellow : Theme.haze)
                 Spacer()
+                if chat.current?.messages.isEmpty == false {
+                    let used = chat.contextTokens
+                    let limit = ContextLimit.current.tokens
+                    Text(L.t("上下文 ", "Context ") + "~\(used / 1000)K / \(ContextLimit.current.title)")
+                        .font(Theme.text(11.5)).monospacedDigit()
+                        .foregroundStyle(used > limit * 6 / 10 ? Theme.orange : Theme.haze)
+                }
             }
             if !images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -219,6 +233,10 @@ struct ChatView: View {
                 }
             }
             if let id = chat.currentID {
+                Button { chat.compactNow() } label: {
+                    Label(L.t("压缩上下文", "Compact context"), systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+                .disabled(chat.busy)
                 Button(role: .destructive) { chat.delete(id) } label: {
                     Label(L.t("删除这个对话", "Delete this chat"), systemImage: "trash")
                 }

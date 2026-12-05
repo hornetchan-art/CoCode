@@ -9,6 +9,7 @@ struct SettingsView: View {
     @AppStorage(BrowserConfirm.key) private var confirm = BrowserConfirm.risky.rawValue
     @AppStorage(ChatProtocol.key) private var chatProtocol = ChatProtocol.auto.rawValue
     @State private var loadingModels = false
+    @AppStorage(ContextLimit.key) private var contextLimit = ContextLimit.k128.rawValue
     @State private var editing: Server?
     @State private var copied = false
     @State private var crash = CrashLog.last
@@ -72,6 +73,13 @@ struct SettingsView: View {
                         Text(L.t("Key 只存在这台手机的钥匙串里。对话直接从手机发给 Anthropic，按用量计费。",
                                  "The key stays in this phone's Keychain. Chats go from the phone straight to Anthropic and are billed per use."))
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                    }
+
+                    section(L.t("上下文", "Context")) {
+                        HStack { ForEach(ContextLimit.allCases) { c in Button(c.title) { contextLimit = c.rawValue }.buttonStyle(PillButtonStyle(filled: contextLimit == c.rawValue)) } }
+                        Text(L.t("模型的上下文上限。对话用到 60% 时，较早的内容会自动压缩成摘要，最近两轮保留原文；旧的网页读取结果会自动缩短。手机上仍能看到完整记录。",
+                                 "The model's context window. At 60%, older messages are summarized automatically and the last two exchanges stay verbatim; old page reads are shortened. The full history stays visible on the phone."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
                     }
 
                     section(L.t("浏览器操作前确认", "Confirm browser actions")) {

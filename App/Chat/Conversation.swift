@@ -7,33 +7,123 @@ struct Conversation: Codable, Identifiable, Hashable {
     var model: String?
     var messages: [JSONValue] = []
     var updated = Date()
+    /// Summary that stands in for messages[0..<summaryUpTo] when talking to the model.
+    var summary: String?
+    var summaryUpTo = 0
+
+    init() {}
+
+    /// Every field is optional on decode, so chats saved by older versions still load.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        messages = try c.decodeIfPresent([JSONValue].self, forKey: .messages) ?? []
+        updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? Date()
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        summaryUpTo = try c.decodeIfPresent(Int.self, forKey: .summaryUpTo) ?? 0
+    }
 
     var displayTitle: String { title.isEmpty ? L.t("新对话", "New chat") : title }
 
-    /// History to send: drops old screenshots to keep requests small (only the
-    /// newest two images stay).
-    func apiMessages(keepImages: Int = 2) -> [JSONValue] {
-        var remaining = keepImages
-        var result = messages
+    /// History to send. Three things keep it small:
+    /// 1. Messages covered by `summary` are replaced by it.
+    /// 2. Long tool results older than the newest `keepToolResults` are cut short.
+    /// 3. Only the newest `keepImages` images stay.
+    /// The full history stays in `messages` for display.
+    func apiMessages(keepImages: Int = 2, keepToolResults: Int = 4, trimTo: Int = 400) -> [JSONValue] {
+        var result = Array(messages[min(summaryUpTo, messages.count)...])
+        var remainingImages = keepImages
+        var remainingResults = keepToolResults
         for m in result.indices.reversed() {
             guard var content = result[m]["content"]?.arrayValue else { continue }
-            for b in content.indices.reversed() where content[b]["type"]?.stringValue == "tool_result" {
-                guard let inner = content[b]["content"]?.arrayValue,
-                      inner.contains(where: { $0["type"]?.stringValue == "image" }) else { continue }
-                if remaining > 0 {
-                    remaining -= 1
-                } else {
-                    content[b]["content"] = .string("[older screenshot removed]")
-                }
-            }
-            for b in content.indices.reversed() where content[b]["type"]?.stringValue == "image" {
-                if remaining > 0 { remaining -= 1 } else {
-                    content[b] = ["type": "text", "text": "[older image removed]"]
+            for b in content.indices.reversed() {
+                switch content[b]["type"]?.stringValue {
+                case "tool_result":
+                    let inner = content[b]["content"]
+                    if inner?.arrayValue?.contains(where: { $0["type"]?.stringValue == "image" }) == true {
+                        if remainingImages > 0 {
+                            remainingImages -= 1
+                        } else {
+                            content[b]["content"] = .string("[older screenshot removed]")
+                        }
+                    }
+                    if remainingResults > 0 {
+                        remainingResults -= 1
+                    } else if let text = content[b]["content"]?.stringValue, text.count > trimTo + 100 {
+                        content[b]["content"] = .string(String(text.prefix(trimTo)) + "\n…[older result trimmed, \(text.count) characters]")
+                    }
+                case "image":
+                    if remainingImages > 0 { remainingImages -= 1 } else {
+                        content[b] = ["type": "text", "text": "[older image removed]"]
+                    }
+                default:
+                    break
                 }
             }
             result[m]["content"] = .array(content)
         }
+        if let summary, !result.isEmpty {
+            // Merged into the first kept user message, so roles still alternate.
+            var content = result[0]["content"]?.arrayValue ?? []
+            content.insert(["type": "text", "text": .string("[Summary of the earlier conversation]\n\(summary)\n[End of summary]")], at: 0)
+            result[0]["content"] = .array(content)
+        }
         return result
+    }
+
+    /// Rough token count of what `apiMessages()` sends: UTF-8 bytes / 3 (about
+    /// right for Chinese, generous for English), plus ~1600 per image.
+    func estimatedTokens() -> Int {
+        let messages = apiMessages()
+        var bytes = 0
+        var images = 0
+        for message in messages {
+            for block in message["content"]?.arrayValue ?? [] {
+                if block["type"]?.stringValue == "image" { images += 1; continue }
+                if let inner = block["content"]?.arrayValue {
+                    images += inner.filter { $0["type"]?.stringValue == "image" }.count
+                }
+                if let data = try? block.encoded() { bytes += data.count }
+            }
+        }
+        return bytes / 3 + images * 1600
+    }
+
+    /// Where a summary can end: the start of the second-to-last real user turn,
+    /// so the latest exchange stays verbatim and tool calls keep their results.
+    func compactionCut() -> Int? {
+        let starts = messages.indices.filter { index in
+            guard messages[index]["role"]?.stringValue == "user" else { return false }
+            let blocks = messages[index]["content"]?.arrayValue ?? []
+            return !blocks.contains { $0["type"]?.stringValue == "tool_result" }
+        }
+        guard starts.count >= 2 else { return nil }
+        let cut = starts[starts.count - 2]
+        return cut > summaryUpTo ? cut : nil
+    }
+
+    /// Plain-text transcript of messages[from..<to], for the summarizer.
+    func transcript(from: Int, to: Int, maxResult: Int = 600) -> String {
+        var lines: [String] = []
+        for message in messages[from ..< to] {
+            let role = message["role"]?.stringValue == "assistant" ? "Assistant" : "User"
+            for block in message["content"]?.arrayValue ?? [] {
+                switch block["type"]?.stringValue {
+                case "text": lines.append("\(role): \(block["text"]?.stringValue ?? "")")
+                case "image": lines.append("\(role): [image]")
+                case "tool_use":
+                    let input = (try? (block["input"] ?? .null).encoded()).map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    lines.append("Assistant called \(block["name"]?.stringValue ?? "?")(\(input.prefix(300)))")
+                case "tool_result":
+                    let (text, images) = TaskTranscript.flatten(block["content"])
+                    lines.append("Tool result: \(text.prefix(maxResult))\(text.count > maxResult ? "…" : "")\(images.isEmpty ? "" : " [screenshot]")")
+                default: break
+                }
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -42,11 +132,32 @@ enum ChatRow: Identifiable, Hashable {
     case user(id: String, text: String, images: Int)
     case assistant(id: String, text: String)
     case tool(id: String, name: String, summary: String, result: String?, isError: Bool, image: String?)
+    /// "Earlier messages were summarized" divider.
+    case marker(id: String, text: String)
 
     var id: String {
         switch self {
-        case let .user(id, _, _), let .assistant(id, _), let .tool(id, _, _, _, _, _): return id
+        case let .user(id, _, _), let .assistant(id, _), let .tool(id, _, _, _, _, _), let .marker(id, _): return id
         }
+    }
+
+    /// Rows for a conversation, with a divider where the summary ends.
+    static func rows(for conversation: Conversation) -> [ChatRow] {
+        let all = rows(for: conversation.messages)
+        guard conversation.summary != nil, conversation.summaryUpTo > 0 else { return all }
+        let marker = ChatRow.marker(id: "summary-\(conversation.summaryUpTo)",
+                                    text: L.t("以上 \(conversation.summaryUpTo) 条消息已压缩成摘要，模型现在看到的是摘要", "The \(conversation.summaryUpTo) messages above were summarized; the model now sees the summary"))
+        // Rows from messages before the cut have ids u<m>/a<m>-… with m < summaryUpTo.
+        let index = all.firstIndex { row in
+            switch row {
+            case let .user(id, _, _): return Int(id.dropFirst()) ?? 0 >= conversation.summaryUpTo
+            case let .assistant(id, _): return Int(id.dropFirst().split(separator: "-").first ?? "") ?? 0 >= conversation.summaryUpTo
+            default: return false
+            }
+        } ?? all.count
+        var rows = all
+        rows.insert(marker, at: index)
+        return rows
     }
 
     static func rows(for messages: [JSONValue]) -> [ChatRow] {
