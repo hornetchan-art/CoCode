@@ -294,7 +294,7 @@ struct ToolRow: View {
 /// "May the assistant do this?" with allow and deny.
 struct ApprovalCard: View {
     let prompt: ApprovalPrompt
-    let onAnswer: (Bool) -> Void
+    let onAnswer: (ApprovalDecision) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -303,7 +303,7 @@ struct ApprovalCard: View {
                 Text(L.t("需要你确认：", "Needs your OK: ") + prompt.title).font(Theme.display(15))
             }
             ScrollView {
-                Text(prompt.detail).font(Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
+                Text(prompt.detail).font(prompt.alwaysKey == "vps_run_command" ? Theme.mono(13) : Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
             .frame(maxHeight: 160)
@@ -311,8 +311,11 @@ struct ApprovalCard: View {
                 Text(warning).font(Theme.text(13)).foregroundStyle(Theme.orange)
             }
             HStack {
-                Button(L.t("不行", "Deny")) { onAnswer(false) }.buttonStyle(PillButtonStyle())
-                Button(L.t("可以", "Allow")) { onAnswer(true) }.buttonStyle(PillButtonStyle(filled: true))
+                Button(L.t("不行", "Deny")) { onAnswer(.deny) }.buttonStyle(PillButtonStyle())
+                Button(L.t("可以", "Allow")) { onAnswer(.allow) }.buttonStyle(PillButtonStyle(filled: true))
+                if prompt.alwaysKey != nil {
+                    Button(L.t("这个对话都允许", "Allow for this chat")) { onAnswer(.allowForChat) }.buttonStyle(PillButtonStyle())
+                }
             }
         }
         .padding(14)

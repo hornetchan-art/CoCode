@@ -19,6 +19,17 @@ enum ToolDefinitions {
     ]
 
     static let vps: [JSONValue] = [
+        tool("vps_run_command", """
+            Run a shell command on the user's VPS over SSH, as the logged-in user, in a login bash. The user \
+            approves each command (or all commands for this chat). Returns the exit code and combined \
+            stdout/stderr (long output is cut). Use it to inspect the server, install software and fix setup \
+            problems. Commands time out (default 120 s, max 1800 s); for longer jobs start them with \
+            `nohup … > ~/job.log 2>&1 &` and check the log with later commands. Nothing is interactive: \
+            use -y flags, and sudo only works if it needs no password.
+            """,
+             ["command": ["type": "string", "description": "Shell commands to run (bash)"],
+              "timeout_seconds": ["type": "integer", "description": "Default 120, max 1800"]],
+             required: ["command"]),
         tool("vps_list_folders", "List folders on the user's VPS, to pick where a coding task should run.",
              ["path": ["type": "string", "description": "Folder to list; defaults to the home folder"]]),
         tool("vps_start_task", """
@@ -71,9 +82,22 @@ enum ToolDefinitions {
             text += """
 
 
-            The user has a VPS with Claude Code. For coding work, or long jobs that should continue after the app \
-            closes, use vps_start_task with complete instructions, then check it with vps_task_status. Prefer mode \
-            "ask" unless the user said otherwise.
+            The user has a VPS. You can run commands on it directly with vps_run_command. For coding work, or \
+            long jobs that should continue after the app closes, use vps_start_task (Claude Code on the server) \
+            with complete instructions, then check it with vps_task_status. Prefer mode "ask" unless the user \
+            said otherwise.
+
+            If a task fails because Claude Code or CoCode isn't set up, set the server up yourself with \
+            vps_run_command, checking each result before the next step:
+            - CoCode's task runner: curl -fsSL https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/install.sh | bash \
+              (it installs ~/.cocode/bin/cocode-run, Claude Code, Node.js 24 and Chrome; read its log if it fails).
+            - Claude Code alone: curl -fsSL https://claude.ai/install.sh | bash, then ~/.local/bin/claude --version. \
+              If claude.ai is unreachable from the server, npm install -g @anthropic-ai/claude-code works too (needs Node 18+).
+            - Node.js 24 on Debian/Ubuntu: curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y nodejs
+            - Claude Code's key: the user can tap "Use the app's key" in the server settings, which writes \
+              ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY to ~/.cocode/env. Don't print keys in command output.
+            - As root, Claude Code refuses "auto" mode; suggest a regular user (the server settings' Set up button can create one).
+            Explain what you're about to run in one line before each command.
             """
         }
         return text

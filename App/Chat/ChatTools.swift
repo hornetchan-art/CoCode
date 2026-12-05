@@ -53,6 +53,12 @@ struct ApprovalPrompt: Identifiable {
     let title: String
     let detail: String
     let warning: String?
+    /// When set, the user may allow this kind of step for the rest of the chat.
+    var alwaysKey: String? = nil
+}
+
+enum ApprovalDecision {
+    case deny, allow, allowForChat
 }
 
 /// Runs the chat model's tool calls against the in-app browser and the VPS.
@@ -127,6 +133,23 @@ struct ChatTools {
                     return (.string("Open the Browser tab once so the page has a size, then try again."), true)
                 }
                 return (.array([["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": .string(jpeg)]]]), false)
+
+            case "vps_run_command":
+                let command = input["command"]?.stringValue ?? ""
+                let timeout = input["timeout_seconds"]?.intValue ?? 120
+                guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (.string("Empty command."), true) }
+                let where_ = tasks.currentServer.map { "\($0.user)@\($0.host)" } ?? "VPS"
+                guard await ask(ApprovalPrompt(title: L.t("在 \(where_) 上运行命令", "Run a command on \(where_)"), detail: command,
+                                               warning: nil, alwaysKey: "vps_run_command")) else { return declined() }
+                browser.activity = L.t("在 VPS 上运行命令", "Running on the VPS")
+                defer { browser.activity = nil }
+                let (code, output) = try await tasks.shell(command, timeoutSeconds: timeout)
+                var text = output
+                if text.count > 12000 {
+                    text = String(text.prefix(4000)) + "\n…[\(text.count - 10000) characters cut]…\n" + String(text.suffix(6000))
+                }
+                let note = code == 124 ? " (timed out after \(timeout) s)" : ""
+                return (.string("exit \(code)\(note)\n\(text)"), code != 0)
 
             case "vps_list_folders":
                 let listing = try await tasks.folders(at: input["path"]?.stringValue ?? "~")

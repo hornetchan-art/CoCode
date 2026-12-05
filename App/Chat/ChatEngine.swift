@@ -27,6 +27,9 @@ final class ChatEngine: ObservableObject {
     let browser: BrowserController
     let tasks: TaskCenter
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
+    private var pendingAlwaysKey: String?
+    /// Steps the user allowed for the rest of a chat, by conversation.
+    private var allowedForChat: [UUID: Set<String>] = [:]
     private var running: Task<Void, Never>?
     static let maxRounds = 30
 
@@ -145,14 +148,24 @@ final class ChatEngine: ObservableObject {
     }
 
     func answer(_ allow: Bool) {
+        answer(allow ? .allow : .deny)
+    }
+
+    func answer(_ decision: ApprovalDecision) {
+        if decision == .allowForChat, let key = pendingAlwaysKey, let id = currentID {
+            allowedForChat[id, default: []].insert(key)
+        }
         pendingApproval = nil
-        approvalContinuation?.resume(returning: allow)
+        pendingAlwaysKey = nil
+        approvalContinuation?.resume(returning: decision != .deny)
         approvalContinuation = nil
     }
 
     private func ask(_ prompt: ApprovalPrompt) async -> Bool {
         if Task.isCancelled { return false }
+        if let key = prompt.alwaysKey, let id = currentID, allowedForChat[id]?.contains(key) == true { return true }
         return await withCheckedContinuation { continuation in
+            pendingAlwaysKey = prompt.alwaysKey
             approvalContinuation = continuation
             pendingApproval = prompt
         }

@@ -100,6 +100,20 @@ final class TaskCenter: ObservableObject {
         await recordHostKey(for: server)
     }
 
+    /// Runs a shell command on the current server; returns exit code and combined output.
+    func shell(_ command: String, timeoutSeconds: Int) async throws -> (exitCode: Int, output: String) {
+        let (server, runner) = try currentRunner()
+        let result = try await runner.shell(command, timeoutSeconds: timeoutSeconds)
+        await recordHostKey(for: server)
+        var text = result.stdout
+        var code = result.exitCode
+        if let range = text.range(of: "__cocode_exit=", options: .backwards) {
+            code = Int(text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)) ?? code
+            text = String(text[..<range.lowerBound])
+        }
+        return (code, text + result.stderr)
+    }
+
     func createUser(on server: Server, name: String) async throws {
         try await runner(for: server).createUser(name, publicKey: SSHKeys.publicKeyLine)
     }

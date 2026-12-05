@@ -8,6 +8,15 @@ struct RemoteRunner {
     static let installCommand = "curl -fsSL https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/install.sh | bash"
     private static let runner = "python3 ~/.cocode/bin/cocode-run"
 
+    /// Runs a shell command for the chat assistant. The script travels as base64
+    /// and runs in a login bash (so PATH matches an interactive login), under
+    /// `timeout` so a stuck command can't hang the app.
+    func shell(_ command: String, timeoutSeconds: Int) async throws -> CommandOutput {
+        let script = Data(command.utf8).base64EncodedString()
+        let seconds = max(5, min(timeoutSeconds, 1800))
+        return try await session.run("echo \(script) | base64 -d | timeout -k 5 \(seconds) bash -l 2>&1; echo \"__cocode_exit=$?\"")
+    }
+
     /// Logs in and runs `echo`; true if the server answered.
     func ping() async throws {
         let ping = try await session.run("echo cocode-ok")
