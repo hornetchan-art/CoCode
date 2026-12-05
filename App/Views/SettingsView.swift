@@ -7,6 +7,8 @@ struct SettingsView: View {
     @State private var apiKey = Keychain.string(for: AnthropicClient.keyAccount) ?? ""
     @State private var baseURL = UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey) ?? ""
     @AppStorage(BrowserConfirm.key) private var confirm = BrowserConfirm.risky.rawValue
+    @AppStorage(ChatProtocol.key) private var chatProtocol = ChatProtocol.auto.rawValue
+    @State private var loadingModels = false
     @State private var editing: Server?
     @State private var copied = false
     @State private var crash = CrashLog.last
@@ -33,6 +35,18 @@ struct SettingsView: View {
                                         }
                                     }
                                 }
+                            }
+                            Button(loadingModels ? L.t("获取中…", "Loading…") : L.t("刷新模型列表", "Refresh model list")) {
+                                Keychain.setString(apiKey, for: AnthropicClient.keyAccount)
+                                let trimmed = baseURL.trimmingCharacters(in: .whitespaces)
+                                UserDefaults.standard.set(trimmed.isEmpty ? nil : trimmed, forKey: AnthropicClient.baseURLKey)
+                                loadingModels = true
+                                Task { await chat.loadModels(); loadingModels = false }
+                            }
+                            .buttonStyle(PillButtonStyle())
+                            .disabled(loadingModels)
+                            if !chat.models.isEmpty {
+                                Text(L.t("共 \(chat.models.count) 个模型", "\(chat.models.count) models")).font(Theme.text(12)).foregroundStyle(Theme.haze)
                             } else if let error = chat.modelsError {
                                 Text(L.t("拿不到模型列表：", "Couldn't fetch the model list: ") + error +
                                      L.t("。可以直接在上面填模型名。", ". You can type the model name above."))
@@ -47,6 +61,14 @@ struct SettingsView: View {
                             Task { await chat.loadModels() }
                         }
                         .buttonStyle(PillButtonStyle(filled: true))
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L.t("接口格式", "API format")).font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                            HStack { ForEach(ChatProtocol.allCases) { p in Button(p.title) { chatProtocol = p.rawValue }.buttonStyle(PillButtonStyle(filled: chatProtocol == p.rawValue)) } }
+                            Text(L.t("自动：名字带 claude 的模型走 Claude 格式（/v1/messages），其他模型走 OpenAI 格式（/v1/chat/completions）。现在用的是：",
+                                     "Auto: models with claude in the name use the Claude format (/v1/messages); others use the OpenAI format (/v1/chat/completions). Now using: ")
+                                 + (ChatProtocol(rawValue: chatProtocol) ?? .auto).resolved(for: chat.model).title)
+                                .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                        }
                         Text(L.t("Key 只存在这台手机的钥匙串里。对话直接从手机发给 Anthropic，按用量计费。",
                                  "The key stays in this phone's Keychain. Chats go from the phone straight to Anthropic and are billed per use."))
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze)

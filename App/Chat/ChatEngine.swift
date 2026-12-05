@@ -130,11 +130,11 @@ final class ChatEngine: ObservableObject {
         for _ in 0 ..< Self.maxRounds {
             guard let conversation = conversations.first(where: { $0.id == id }) else { return }
             streamingText = ""
-            let reply: MessageStream
+            let reply: AssistantTurn
             do {
                 reply = try await client.stream(model: conversation.model ?? model,
                                                 system: ToolDefinitions.systemPrompt(hasVPS: hasVPS),
-                                                messages: conversation.apiMessages(), tools: tools) { [weak self] _, delta in
+                                                messages: conversation.apiMessages(), tools: tools) { [weak self] delta in
                     self?.streamingText += delta
                 }
             } catch is CancellationError {
