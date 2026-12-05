@@ -132,8 +132,10 @@ final class ChatEngine: ObservableObject {
             streamingText = ""
             let reply: AssistantTurn
             do {
-                reply = try await client.stream(model: conversation.model ?? model,
-                                                system: ToolDefinitions.systemPrompt(hasVPS: hasVPS),
+                // The model picked in Settings applies to every chat, old ones included.
+            let activeModel = model
+            reply = try await client.stream(model: activeModel,
+                                                system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel),
                                                 messages: conversation.apiMessages(), tools: tools) { [weak self] delta in
                     self?.streamingText += delta
                 }

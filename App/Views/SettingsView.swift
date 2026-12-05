@@ -280,7 +280,14 @@ struct ServerEditor: View {
             } else {
                 lines.append(L.t("Claude Code 没配 Key：用订阅登录过就没问题，否则点下面的“用 App 的 Key”。", "No key set for Claude Code: fine if you signed in with a subscription, otherwise tap “Use the app's key” below."))
             }
-            lines.append(check.npx != nil ? L.t("Node.js：有（浏览器功能可用）", "Node.js: yes (browser features available)") : L.t("Node.js：没有（浏览器功能不可用）", "Node.js: missing (no browser features)"))
+            let major = Int((check.nodeVersion ?? "").dropFirst().split(separator: ".").first ?? "") ?? 0
+            if check.npx == nil {
+                lines.append(L.t("Node.js：没有（浏览器功能不可用，点“在服务器上安装”装 Node 24）", "Node.js: missing (no browser features; Install on server adds Node 24)"))
+            } else if major < 24 {
+                lines.append(L.t("Node.js \(check.nodeVersion ?? "")：太旧，点“在服务器上安装”升级到 24", "Node.js \(check.nodeVersion ?? ""): too old; Install on server upgrades it to 24"))
+            } else {
+                lines.append("Node.js \(check.nodeVersion ?? "")" + L.t("（浏览器功能可用）", " (browser features available)"))
+            }
             if check.root { lines.append(L.t("你在用 root 登录：“全部放行”模式会被 Claude Code 拒绝，建议另建一个普通用户。", "You're logged in as root: Claude Code refuses Allow all mode; a regular user is better.")) }
             lines.append(check.macBridge ? L.t("Mac 浏览器桥接：已连上", "Mac bridge: connected") : L.t("Mac 浏览器桥接：没开", "Mac bridge: not running"))
             status = lines.joined(separator: "\n")

@@ -138,6 +138,7 @@ struct ServerCheck: Codable {
     var claude: String?
     var claudeVersion: String?
     var node: String?
+    var nodeVersion: String?
     var npx: String?
     var apiKey: Bool
     var baseUrl: String?

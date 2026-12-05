@@ -154,8 +154,16 @@ def cmd_version():
                                             timeout=20, env=env).stdout.strip()
         except Exception:
             pass
+    node = which("node", env)
+    node_version = None
+    if node:
+        try:
+            node_version = subprocess.run([node, "-v"], capture_output=True, text=True, timeout=10, env=env).stdout.strip()
+        except Exception:
+            pass
     out({
         "version": VERSION,
+        "nodeVersion": node_version,
         "claude": claude,
         "claudeVersion": claude_version,
         "node": which("node", env),

@@ -53,15 +53,21 @@ if ! command -v claude >/dev/null; then
   curl -fsSL https://claude.ai/install.sh | bash
 fi
 
-# Node.js runs the Playwright MCP server for the browser features.
-if ! command -v npx >/dev/null; then
-  say "Installing Node.js 22"
+# Node.js 24 (current LTS) runs the Playwright MCP server for the browser features.
+NODE_MAJOR=24
+node_major() { node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/'; }
+if ! command -v node >/dev/null || [[ "$(node_major)" -lt $NODE_MAJOR ]]; then
+  say "Installing Node.js $NODE_MAJOR (found: $(node -v 2>/dev/null || echo none))"
   if command -v apt-get >/dev/null && as_root true; then
-    curl -fsSL https://deb.nodesource.com/setup_22.x | as_root bash -
+    curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | as_root bash -
     as_root apt-get install -y nodejs
+  elif command -v dnf >/dev/null && as_root true; then
+    curl -fsSL https://rpm.nodesource.com/setup_${NODE_MAJOR}.x | as_root bash -
+    as_root dnf install -y nodejs
   else
-    warn "Couldn't install Node.js (needs apt and sudo). Browser features stay off until node and npx exist."
+    warn "Couldn't install Node.js $NODE_MAJOR (needs apt or dnf, and sudo). Browser features need node $NODE_MAJOR+ and npx."
   fi
+  hash -r
 fi
 
 # Google Chrome for the VPS browser (Playwright MCP uses the "chrome" channel).

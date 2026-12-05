@@ -51,10 +51,13 @@ enum ToolDefinitions {
         ]
     }
 
-    static func systemPrompt(hasVPS: Bool, now: Date = Date()) -> String {
+    static func systemPrompt(hasVPS: Bool, model: String, now: Date = Date()) -> String {
         let date = ISO8601DateFormatter.string(from: now, timeZone: .current, formatOptions: [.withFullDate])
         var text = """
         You are CoCode, an assistant on the user's iPhone. Today is \(date). Reply in the user's language.
+
+        This conversation runs on the model "\(model)", chosen by the user in CoCode. If asked which model \
+        you are, give that exact name; don't guess another one from memory.
 
         You can drive an in-app browser with the browser_* tools. Read the page before acting and after it \
         changes. Keep going until the task is done, then summarize what you did. The user watches the browser \

@@ -85,7 +85,9 @@ struct RootView: View {
         .onChange(of: phase) { _, now in
             if now == .active { Task { await tasks.refresh() } }
         }
+        .onAppear { KeyboardDismiss.shared.install() }
         .task {
+            KeyboardDismiss.shared.install()
             await tasks.refresh()
             await chat.loadModels()
         }
