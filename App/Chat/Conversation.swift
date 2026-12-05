@@ -210,6 +210,13 @@ enum ChatRow: Identifiable, Hashable {
         case "browser_back": return L.t("返回上一页", "Back")
         case "browser_screenshot": return L.t("截图", "Screenshot")
         case "vps_run_command": return "$ " + (input["command"]?.stringValue ?? "")
+        case "run_shortcut": return L.t("快捷指令：", "Shortcut: ") + (input["name"]?.stringValue ?? "")
+        case "github_list_repos": return L.t("GitHub 仓库列表", "GitHub repositories")
+        case "github_list_dir", "github_read_file":
+            return "GitHub \(input["repo"]?.stringValue ?? "")/\(input["path"]?.stringValue ?? "")"
+        case "github_write_file": return L.t("提交 ", "Commit ") + (input["path"]?.stringValue ?? "") + " → " + (input["branch"]?.stringValue ?? "")
+        case "github_create_branch": return L.t("新建分支 ", "Branch ") + (input["branch"]?.stringValue ?? "")
+        case "github_create_pull_request": return "PR: " + (input["title"]?.stringValue ?? "")
         case "vps_list_folders": return L.t("列出 VPS 目录 ", "List VPS folder ") + (input["path"]?.stringValue ?? "~")
         case "vps_start_task": return L.t("VPS 任务：", "VPS task: ") + String((input["prompt"]?.stringValue ?? "").prefix(80))
         case "vps_task_status": return L.t("查看任务 ", "Check task ") + (input["task_id"]?.stringValue ?? "")

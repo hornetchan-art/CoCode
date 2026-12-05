@@ -151,6 +151,43 @@ struct ChatTools {
                 let note = code == 124 ? " (timed out after \(timeout) s)" : ""
                 return (.string("exit \(code)\(note)\n\(text)"), code != 0)
 
+            case "run_shortcut":
+                let name = (input["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = input["input"]?.stringValue
+                guard !name.isEmpty else { return (.string("Missing shortcut name."), true) }
+                let detail = text.map { "\(name)\n\n" + L.t("输入：", "Input: ") + $0 } ?? name
+                guard await ask(ApprovalPrompt(title: L.t("运行快捷指令", "Run shortcut"), detail: detail, warning: nil,
+                                               alwaysKey: "run_shortcut:\(name)")) else { return declined() }
+                let output = try await ShortcutBridge.shared.run(name: name, input: text)
+                return (.string(output.isEmpty ? "The shortcut finished (no text output)." : "Output:\n\(output)"), false)
+
+            case "github_list_repos":
+                return (.string(try await github().listRepos()), false)
+            case "github_list_dir":
+                return (.string(try await github().listDir(repo: input["repo"]?.stringValue ?? "", path: input["path"]?.stringValue ?? "",
+                                                           ref: input["ref"]?.stringValue)), false)
+            case "github_read_file":
+                return (.string(try await github().readFile(repo: input["repo"]?.stringValue ?? "", path: input["path"]?.stringValue ?? "",
+                                                            ref: input["ref"]?.stringValue)), false)
+            case "github_write_file":
+                let repo = input["repo"]?.stringValue ?? "", path = input["path"]?.stringValue ?? ""
+                let branch = input["branch"]?.stringValue ?? "", content = input["content"]?.stringValue ?? ""
+                let message = input["message"]?.stringValue ?? "Update \(path)"
+                guard await ask(ApprovalPrompt(title: L.t("提交到 GitHub", "Commit to GitHub"),
+                                               detail: "\(repo) · \(branch)\n\(path)\n\(message)\n\n" + String(content.prefix(3000)),
+                                               warning: nil, alwaysKey: "github_write:\(repo):\(branch)")) else { return declined() }
+                return (.string(try await github().writeFile(repo: repo, path: path, content: content, message: message, branch: branch)), false)
+            case "github_create_branch":
+                let repo = input["repo"]?.stringValue ?? "", branch = input["branch"]?.stringValue ?? ""
+                guard await ask(ApprovalPrompt(title: L.t("新建分支", "Create branch"), detail: "\(repo): \(branch)", warning: nil)) else { return declined() }
+                return (.string(try await github().createBranch(repo: repo, branch: branch, from: input["from"]?.stringValue)), false)
+            case "github_create_pull_request":
+                let repo = input["repo"]?.stringValue ?? "", head = input["head"]?.stringValue ?? ""
+                let title = input["title"]?.stringValue ?? ""
+                guard await ask(ApprovalPrompt(title: L.t("创建 Pull Request", "Open a pull request"), detail: "\(repo): \(head)\n\(title)", warning: nil)) else { return declined() }
+                return (.string(try await github().createPullRequest(repo: repo, head: head, base: input["base"]?.stringValue,
+                                                                     title: title, body: input["body"]?.stringValue ?? "")), false)
+
             case "vps_list_folders":
                 let listing = try await tasks.folders(at: input["path"]?.stringValue ?? "~")
                 let text = "\(listing.path)\(listing.git ? " (git repository)" : "")\n" + listing.dirs.map { "  \($0)/" }.joined(separator: "\n")
@@ -176,6 +213,13 @@ struct ChatTools {
         } catch {
             return (.string(error.localizedDescription), true)
         }
+    }
+
+    private func github() throws -> GitHubClient {
+        guard let client = GitHubClient() else {
+            throw GitHubClient.Failure(message: "GitHub isn't connected. Ask the user to add a token in Settings → GitHub.")
+        }
+        return client
     }
 
     private func declined() -> (JSONValue, Bool) {

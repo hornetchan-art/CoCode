@@ -4,6 +4,11 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject private var tasks: TaskCenter
     @EnvironmentObject private var chat: ChatEngine
+    @EnvironmentObject private var shortcutBridge: ShortcutBridge
+    @State private var newShortcut = ""
+    @State private var newShortcutNote = ""
+    @State private var githubToken = Keychain.string(for: GitHubClient.tokenAccount) ?? ""
+    @State private var githubStatus: String?
     @State private var apiKey = Keychain.string(for: AnthropicClient.keyAccount) ?? ""
     @State private var baseURL = UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey) ?? ""
     @AppStorage(BrowserConfirm.key) private var confirm = BrowserConfirm.risky.rawValue
@@ -79,6 +84,60 @@ struct SettingsView: View {
                         HStack { ForEach(ContextLimit.allCases) { c in Button(c.title) { contextLimit = c.rawValue }.buttonStyle(PillButtonStyle(filled: contextLimit == c.rawValue)) } }
                         Text(L.t("模型的上下文上限。对话用到 60% 时，较早的内容会自动压缩成摘要，最近两轮保留原文；旧的网页读取结果会自动缩短。手机上仍能看到完整记录。",
                                  "The model's context window. At 60%, older messages are summarized automatically and the last two exchanges stay verbatim; old page reads are shortened. The full history stays visible on the phone."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    section(L.t("快捷指令", "Shortcuts")) {
+                        Text(L.t("AI 可以运行这里列出的快捷指令来操作手机（发消息、提醒、闹钟、家庭、别的 App 的动作）。先在“快捷指令”App 里建好，再把名字原样填在这里。每次运行都会先问你。",
+                                 "The assistant can run the shortcuts listed here to act on the phone (messages, reminders, alarms, Home, other apps' actions). Create them in the Shortcuts app first, then add their exact names here. Each run asks you first."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                        ForEach(shortcutBridge.shortcuts) { item in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name).font(Theme.text(14.5, .medium))
+                                    if !item.note.isEmpty { Text(item.note).font(Theme.text(12)).foregroundStyle(Theme.haze) }
+                                }
+                                Spacer()
+                                Button { shortcutBridge.shortcuts.removeAll { $0.id == item.id } } label: { Image(systemName: "minus.circle") }
+                                    .buttonStyle(.plain).foregroundStyle(Theme.haze)
+                            }
+                        }
+                        TextField(L.t("快捷指令名字", "Shortcut name"), text: $newShortcut).fieldStyle()
+                        TextField(L.t("用途和输入（可选，给 AI 看），比如：记账，输入“项目 金额”", "What it does and its input (optional, for the AI)"), text: $newShortcutNote).fieldStyle()
+                        Button(L.t("添加", "Add")) {
+                            let name = newShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty else { return }
+                            shortcutBridge.shortcuts.append(ShortcutInfo(name: name, note: newShortcutNote.trimmingCharacters(in: .whitespacesAndNewlines)))
+                            newShortcut = ""; newShortcutNote = ""
+                        }
+                        .buttonStyle(PillButtonStyle())
+                    }
+
+                    section("GitHub") {
+                        SecureField(L.t("Personal access token（github_pat_…）", "Personal access token (github_pat_…)"), text: $githubToken)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
+                        HStack {
+                            Button(L.t("保存并测试", "Save and test")) {
+                                Keychain.setString(githubToken, for: GitHubClient.tokenAccount)
+                                Task {
+                                    guard let client = GitHubClient() else { githubStatus = L.t("已断开", "Disconnected"); return }
+                                    do {
+                                        let list = try await client.listRepos()
+                                        githubStatus = L.t("已连接，能看到 \(list.split(separator: "\n").count) 个仓库", "Connected; \(list.split(separator: "\n").count) repositories visible")
+                                    } catch { githubStatus = error.localizedDescription }
+                                }
+                            }
+                            .buttonStyle(PillButtonStyle(filled: true))
+                            if !githubToken.isEmpty {
+                                Button(L.t("断开", "Disconnect")) {
+                                    githubToken = ""; Keychain.setString(nil, for: GitHubClient.tokenAccount); githubStatus = nil
+                                }
+                                .buttonStyle(PillButtonStyle())
+                            }
+                        }
+                        if let githubStatus { Text(githubStatus).font(Theme.text(12.5)).foregroundStyle(Theme.haze) }
+                        Text(L.t("在 github.com → Settings → Developer settings → Fine-grained tokens 生成，只勾你想让 AI 碰的仓库，权限给 Contents 和 Pull requests 的读写。Token 只存在这台手机的钥匙串里。AI 能看代码、建分支、提交、开 PR；要运行代码还是用 VPS。",
+                                 "Create one at github.com → Settings → Developer settings → Fine-grained tokens. Pick only the repositories the AI may touch and give Contents and Pull requests read/write. The token stays in this phone's Keychain. The AI can read code, create branches, commit and open pull requests; running code still happens on the VPS."))
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
                     }
 

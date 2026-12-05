@@ -67,6 +67,15 @@ struct ChatView: View {
                 .padding(.vertical, 12)
             }
             .scrollDismissesKeyboard(.interactively)
+            // Open on the newest message, also when switching chats.
+            .defaultScrollAnchor(.bottom)
+            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: chat.currentID) { _, _ in
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
             .onChange(of: rows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             .onChange(of: chat.streamingText) { _, _ in proxy.scrollTo("bottom") }
             .onChange(of: chat.pendingApproval?.id) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
@@ -285,6 +294,8 @@ struct ToolRow: View {
     }
 
     private var icon: String {
+        if name == "run_shortcut" { return "square.stack.3d.up" }
+        if name.hasPrefix("github_") { return "chevron.left.forwardslash.chevron.right" }
         if name.hasPrefix("browser_") { return "safari" }
         if name.hasPrefix("vps_") { return "terminal" }
         return "wrench.and.screwdriver"

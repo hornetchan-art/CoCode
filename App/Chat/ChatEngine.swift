@@ -190,7 +190,10 @@ final class ChatEngine: ObservableObject {
             save()
         }
         let hasVPS = tasks.currentServer != nil
-        let tools = ToolDefinitions.browser + (hasVPS ? ToolDefinitions.vps : [])
+        let hasGitHub = GitHubClient() != nil
+        let shortcutList = ShortcutBridge.shared.shortcuts
+        let tools = ToolDefinitions.browser + ToolDefinitions.shortcuts + (hasVPS ? ToolDefinitions.vps : [])
+            + (hasGitHub ? ToolDefinitions.github : [])
         let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0) ?? false })
 
         for _ in 0 ..< Self.maxRounds {
@@ -202,7 +205,7 @@ final class ChatEngine: ObservableObject {
                 // The model picked in Settings applies to every chat, old ones included.
             let activeModel = model
             reply = try await client.stream(model: activeModel,
-                                                system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel),
+                                                system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel, shortcuts: shortcutList, hasGitHub: hasGitHub),
                                                 messages: conversation.apiMessages(), tools: tools) { [weak self] delta in
                     self?.streamingText += delta
                 }

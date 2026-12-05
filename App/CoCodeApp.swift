@@ -23,6 +23,9 @@ struct CoCodeApp: App {
                 .environmentObject(browser)
                 .environmentObject(tasks)
                 .environmentObject(chat)
+                .environmentObject(ShortcutBridge.shared)
+                // Shortcuts reports back through cocode://shortcut/…
+                .onOpenURL { ShortcutBridge.shared.handle($0) }
         }
     }
 

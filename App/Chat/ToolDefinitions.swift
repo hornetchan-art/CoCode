@@ -48,6 +48,36 @@ enum ToolDefinitions {
              ["task_id": ["type": "string"]], required: ["task_id"]),
     ]
 
+    static let shortcuts: [JSONValue] = [
+        tool("run_shortcut", """
+            Run one of the user's Shortcuts (the iOS Shortcuts app) and get its text output back. This is how you \
+            act on the phone itself: messages, reminders, alarms, smart home, music, other apps' actions. The \
+            phone switches to Shortcuts and back. The user approves each run.
+            """,
+             ["name": ["type": "string", "description": "Exact shortcut name"],
+              "input": ["type": "string", "description": "Text passed to the shortcut as its input (optional)"]],
+             required: ["name"]),
+    ]
+
+    static let github: [JSONValue] = [
+        tool("github_list_repos", "List the user's GitHub repositories (most recently updated first).", [:]),
+        tool("github_list_dir", "List a folder in a GitHub repository.",
+             ["repo": ["type": "string", "description": "owner/name"], "path": ["type": "string", "description": "Folder path; empty for the root"],
+              "ref": ["type": "string", "description": "Branch, tag or commit (optional)"]], required: ["repo"]),
+        tool("github_read_file", "Read a text file from a GitHub repository.",
+             ["repo": ["type": "string"], "path": ["type": "string"], "ref": ["type": "string"]], required: ["repo", "path"]),
+        tool("github_write_file", "Create or replace a file with a single commit on a branch. Prefer a new branch plus a pull request over committing to the default branch. The user approves.",
+             ["repo": ["type": "string"], "path": ["type": "string"], "content": ["type": "string", "description": "Full new file content"],
+              "message": ["type": "string", "description": "Commit message"], "branch": ["type": "string"]],
+             required: ["repo", "path", "content", "message", "branch"]),
+        tool("github_create_branch", "Create a branch from another branch (default: the repository's default branch). The user approves.",
+             ["repo": ["type": "string"], "branch": ["type": "string"], "from": ["type": "string"]], required: ["repo", "branch"]),
+        tool("github_create_pull_request", "Open a pull request. The user approves.",
+             ["repo": ["type": "string"], "head": ["type": "string", "description": "Branch with the changes"],
+              "base": ["type": "string", "description": "Target branch (default: the default branch)"],
+              "title": ["type": "string"], "body": ["type": "string"]], required: ["repo", "head", "title"]),
+    ]
+
     private static func tool(_ name: String, _ description: String, _ properties: [String: JSONValue],
                              required: [String] = []) -> JSONValue
     {
@@ -62,7 +92,8 @@ enum ToolDefinitions {
         ]
     }
 
-    static func systemPrompt(hasVPS: Bool, model: String, now: Date = Date()) -> String {
+    static func systemPrompt(hasVPS: Bool, model: String, shortcuts: [ShortcutInfo] = [], hasGitHub: Bool = false,
+                             now: Date = Date()) -> String {
         let date = ISO8601DateFormatter.string(from: now, timeZone: .current, formatOptions: [.withFullDate])
         var text = """
         You are CoCode, an assistant on the user's iPhone. Today is \(date). Reply in the user's language.
@@ -78,6 +109,21 @@ enum ToolDefinitions {
         user to type them in the Browser tab, then continue. Don't buy anything, send messages or delete things \
         unless the user clearly asked for exactly that.
         """
+        if !shortcuts.isEmpty {
+            text += "\n\nThe user's Shortcuts you can run with run_shortcut (use these exact names):\n"
+            text += shortcuts.map { "- \($0.name)" + ($0.note.isEmpty ? "" : ": \($0.note)") }.joined(separator: "\n")
+        } else {
+            text += "\n\nrun_shortcut runs the user's iOS Shortcuts; none are listed yet, so ask for the exact name (they can add them in Settings)."
+        }
+        if hasGitHub {
+            text += """
+
+
+            GitHub is connected: read repositories with github_list_dir and github_read_file; make changes on a new \
+            branch (github_create_branch, github_write_file) and open a pull request. Code can't run on the phone; \
+            to run or test it, use the VPS.
+            """
+        }
         if hasVPS {
             text += """
 
