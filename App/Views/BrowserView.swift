@@ -52,7 +52,7 @@ struct BrowserView: View {
                 }
             }
             if let prompt = chat.pendingApproval {
-                ApprovalCard(prompt: prompt, onAnswer: chat.answer)
+                ApprovalCard(prompt: prompt, onAnswer: { chat.answer($0, secret: $1) })
                     .padding(12)
                     .background(Theme.page)
             }

@@ -61,6 +61,22 @@ struct GitHubClient {
         return "?ref=" + (ref.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+#"))) ?? "")
     }
 
+    struct Repo: Identifiable, Hashable {
+        var fullName: String
+        var isPrivate: Bool
+        var description: String?
+        var id: String { fullName }
+    }
+
+    /// The user's repositories, most recently updated first (up to 100).
+    func repos() async throws -> [Repo] {
+        let repos = try await call("GET", "/user/repos?per_page=100&sort=updated").arrayValue ?? []
+        return repos.compactMap { r in
+            guard let name = r["full_name"]?.stringValue else { return nil }
+            return Repo(fullName: name, isPrivate: r["private"] == .bool(true), description: r["description"]?.stringValue)
+        }
+    }
+
     func listRepos() async throws -> String {
         let repos = try await call("GET", "/user/repos?per_page=100&sort=updated").arrayValue ?? []
         return repos.map { r in

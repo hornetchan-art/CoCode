@@ -18,6 +18,10 @@ enum ToolDefinitions {
              [:]),
     ]
 
+    /// Which saved server a vps_* tool works on.
+    private static let server: JSONValue = ["type": "string",
+                                            "description": "Saved server name or user@host; omit for the current server"]
+
     static let vps: [JSONValue] = [
         tool("vps_run_command", """
             Run a shell command on the user's VPS over SSH, as the logged-in user, in a login bash. The user \
@@ -25,34 +29,55 @@ enum ToolDefinitions {
             stdout/stderr (long output is cut). Use it to inspect the server, install software and fix setup \
             problems. Commands time out (default 120 s, max 1800 s). For longer jobs (builds, installs, \
             servers) set background: true; it returns a job id right away and the job keeps running after the \
-            app closes; follow it with vps_job_output. Nothing is interactive: use -y flags, and sudo only \
-            works if it needs no password. To read or change files, prefer vps_read_file, vps_write_file and \
+            app closes; follow it with vps_job_output. Nothing is interactive: use -y flags; for prompts, \
+            passwords (sudo) or programs that need a terminal, use vps_terminal. To read or change files, prefer vps_read_file, vps_write_file and \
             vps_edit_file over cat, sed or heredocs.
             """,
-             ["command": ["type": "string", "description": "Shell commands to run (bash)"],
+             ["command": ["type": "string", "description": "Shell commands to run (bash)"], "server": server,
               "timeout_seconds": ["type": "integer", "description": "Default 120, max 1800 (ignored with background)"],
               "background": ["type": "boolean", "description": "Run detached and return a job id"]],
              required: ["command"]),
+        tool("vps_terminal", """
+            An interactive terminal on a server that stays open between calls (a tmux session). Use it when \
+            state must carry over (cd, exported variables, a virtualenv), for anything that asks questions or \
+            reads a password (sudo, ssh, passwd, installers), for full-screen programs (vim, htop, less), and to \
+            ssh from this server to other hosts. Each call types `input` (Enter is pressed after it unless enter \
+            is false), then presses `keys`, waits until the screen settles (up to wait_seconds), and returns the \
+            screen. Call it with no input to just look at the screen again. For a password or passphrase prompt, \
+            set secret_prompt to a short label: the user types the secret on their phone and it goes straight to \
+            the terminal followed by Enter; you never see it. Never put passwords in input. The user approves \
+            what you type (like vps_run_command). For plain one-off commands vps_run_command is simpler.
+            """,
+             ["input": ["type": "string", "description": "Text to type"],
+              "enter": ["type": "boolean", "description": "Press Enter after input; default true"],
+              "keys": ["type": "array", "items": ["type": "string"],
+                       "description": "tmux key names pressed after input, e.g. C-c, C-d, Tab, Up, Down, Escape, BSpace, Enter, q"],
+              "secret_prompt": ["type": "string", "description": "Ask the user for a secret with this label and type it, then Enter"],
+              "wait_seconds": ["type": "number", "description": "Longest wait for output to settle; default 2, max 60"],
+              "history_lines": ["type": "integer", "description": "Also return this many lines of scrollback; default 0"],
+              "name": ["type": "string", "description": "Terminal name, for several at once; default main"],
+              "close": ["type": "boolean", "description": "End this terminal session"],
+              "server": server]),
         tool("vps_job_output", "Check a background job from vps_run_command: running or finished, its exit code, and the end of its output.",
-             ["job_id": ["type": "string"],
+             ["job_id": ["type": "string"], "server": server,
               "tail_bytes": ["type": "integer", "description": "How much of the output's end to return; default 8000, max 60000"]],
              required: ["job_id"]),
         tool("vps_read_file", """
             Read a text file on the VPS. Returns numbered lines (like cat -n). Paths may start with ~. \
             Reads up to 2000 lines from offset; use offset to page through longer files.
             """,
-             ["path": ["type": "string"],
+             ["path": ["type": "string"], "server": server,
               "offset": ["type": "integer", "description": "First line to return, from 1"],
               "limit": ["type": "integer", "description": "Number of lines; default 2000"]],
              required: ["path"]),
         tool("vps_write_file", "Create or replace a whole file on the VPS (parent folders are created). The user approves. For small changes to an existing file use vps_edit_file.",
-             ["path": ["type": "string"], "content": ["type": "string", "description": "Full new content"]],
+             ["path": ["type": "string"], "content": ["type": "string", "description": "Full new content"], "server": server],
              required: ["path", "content"]),
         tool("vps_edit_file", """
             Replace exact text in a file on the VPS. old_text must match the file exactly (including \
             indentation) and be unique unless replace_all is true; read the file first. The user approves.
             """,
-             ["path": ["type": "string"], "old_text": ["type": "string"], "new_text": ["type": "string"],
+             ["path": ["type": "string"], "old_text": ["type": "string"], "new_text": ["type": "string"], "server": server,
               "replace_all": ["type": "boolean"]],
              required: ["path", "old_text", "new_text"]),
         tool("vps_list_folders", "List folders on the user's VPS, to pick where a coding task should run.",
@@ -120,7 +145,7 @@ enum ToolDefinitions {
     }
 
     static func systemPrompt(hasVPS: Bool, model: String, shortcuts: [ShortcutInfo] = [], hasGitHub: Bool = false,
-                             vpsUser: String? = nil, phoneKey: String? = nil, now: Date = Date()) -> String {
+                             vpsUser: String? = nil, phoneKey: String? = nil, servers: [String] = [], now: Date = Date()) -> String {
         let date = ISO8601DateFormatter.string(from: now, timeZone: .current, formatOptions: [.withFullDate])
         var text = """
         You are CoCode, an assistant on the user's iPhone. Today is \(date). Reply in the user's language.
@@ -160,6 +185,12 @@ enum ToolDefinitions {
             long jobs that should continue after the app closes, use vps_start_task (Claude Code on the server) \
             with complete instructions, then check it with vps_task_status. Prefer mode "ask" unless the user \
             said otherwise.
+
+            Saved servers (pass one as `server` to any vps_* tool except tasks; the first is current):
+            \(servers.map { "- " + $0 }.joined(separator: "\n"))
+            You can't add servers or logins yourself. To reach a host that isn't saved, either ask the user to add \
+            it in Settings → Servers (they type its password or install this phone's key there), or ssh to it from \
+            a saved server in vps_terminal, using secret_prompt for its password.
 
             You log in to the VPS as "\(vpsUser ?? "the configured user")"\
             \(vpsUser == "root" ? "." : "; its home is ~ (/home/\(vpsUser ?? "user")). /root isn't readable by this user, so put task folders under ~.")

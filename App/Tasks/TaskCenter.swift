@@ -74,11 +74,23 @@ final class TaskCenter: ObservableObject {
         return RemoteRunner(session: session)
     }
 
-    private func currentRunner() throws -> (Server, RemoteRunner) {
-        guard let server = currentServer else {
+    private func currentRunner(_ target: Server? = nil) throws -> (Server, RemoteRunner) {
+        guard let server = target ?? currentServer else {
             throw SSHError.remote(L.t("先在设置里添加一台服务器。", "Add a server in Settings first."))
         }
         return (server, runner(for: server))
+    }
+
+    /// A saved server by name, user@host, or host; nil or empty means the current one.
+    func server(named name: String?) throws -> Server? {
+        let wanted = (name ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        guard !wanted.isEmpty else { return currentServer }
+        let matches = servers.filter { [$0.name, "\($0.user)@\($0.host)", $0.host, $0.label].map { $0.lowercased() }.contains(wanted) }
+        if matches.count == 1 { return matches[0] }
+        let known = servers.map { "\($0.label) (\($0.user)@\($0.host))" }.joined(separator: ", ")
+        throw SSHError.remote(matches.isEmpty
+            ? "No saved server called \(name ?? ""). Saved servers: \(known). To use another host, ask the user to add it in Settings → Servers, or ssh to it from a saved server with vps_terminal."
+            : "\(name ?? "") matches several servers; use user@host. Saved servers: \(known)")
     }
 
     /// Saves the host key learned on first connect (trust on first use).
@@ -101,8 +113,8 @@ final class TaskCenter: ObservableObject {
     }
 
     /// Runs a shell command on the current server; returns exit code and combined output.
-    func shell(_ command: String, timeoutSeconds: Int) async throws -> (exitCode: Int, output: String) {
-        let (server, runner) = try currentRunner()
+    func shell(_ command: String, timeoutSeconds: Int, on target: Server? = nil) async throws -> (exitCode: Int, output: String) {
+        let (server, runner) = try currentRunner(target)
         let result = try await runner.shell(command, timeoutSeconds: timeoutSeconds)
         await recordHostKey(for: server)
         var text = result.stdout
@@ -114,30 +126,42 @@ final class TaskCenter: ObservableObject {
         return (code, text + result.stderr)
     }
 
-    func readFile(_ path: String, maxBytes: Int) async throws -> RemoteRunner.RemoteFile {
-        let (server, runner) = try currentRunner()
+    func readFile(_ path: String, maxBytes: Int, on target: Server? = nil) async throws -> RemoteRunner.RemoteFile {
+        let (server, runner) = try currentRunner(target)
         defer { Task { await recordHostKey(for: server) } }
         return try await runner.readFile(path, maxBytes: maxBytes)
     }
 
-    func writeFile(_ path: String, data: Data) async throws {
-        let (server, runner) = try currentRunner()
+    func writeFile(_ path: String, data: Data, on target: Server? = nil) async throws {
+        let (server, runner) = try currentRunner(target)
         defer { Task { await recordHostKey(for: server) } }
         try await runner.writeFile(path, data: data)
     }
 
     /// Starts a detached command; returns its job id and process group id.
-    func startJob(_ command: String) async throws -> (id: String, pid: Int) {
-        let (server, runner) = try currentRunner()
+    func startJob(_ command: String, on target: Server? = nil) async throws -> (id: String, pid: Int) {
+        let (server, runner) = try currentRunner(target)
         defer { Task { await recordHostKey(for: server) } }
         let id = "job-" + UUID().uuidString.prefix(8).lowercased()
         return (id, try await runner.startJob(id: id, command: command))
     }
 
-    func jobState(id: String, tailBytes: Int) async throws -> RemoteRunner.JobState {
-        let (server, runner) = try currentRunner()
+    func jobState(id: String, tailBytes: Int, on target: Server? = nil) async throws -> RemoteRunner.JobState {
+        let (server, runner) = try currentRunner(target)
         defer { Task { await recordHostKey(for: server) } }
         return try await runner.jobState(id: id, tailBytes: tailBytes)
+    }
+
+    func terminal(_ name: String, text: String?, keys: [String], secret: String?, waitSeconds: Double, historyLines: Int,
+                  on target: Server? = nil) async throws -> RemoteRunner.TerminalScreen {
+        let (server, runner) = try currentRunner(target)
+        defer { Task { await recordHostKey(for: server) } }
+        return try await runner.terminal(name: name, text: text, keys: keys, secret: secret, waitSeconds: waitSeconds,
+                                         historyLines: historyLines)
+    }
+
+    func closeTerminal(_ name: String, on target: Server? = nil) async throws {
+        try await currentRunner(target).1.closeTerminal(name: name)
     }
 
     func createUser(on server: Server, name: String) async throws {
@@ -250,6 +274,10 @@ final class TaskCenter: ObservableObject {
 
     func folders(at path: String) async throws -> FolderListing {
         try await currentRunner().1.folders(at: path)
+    }
+
+    func clone(repo: String) async throws -> RemoteRunner.CloneResult {
+        try await currentRunner().1.clone(repo: repo, token: GitHubClient()?.token)
     }
 
     func file(id: String, name: String) async throws -> Data {

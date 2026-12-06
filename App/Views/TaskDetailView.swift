@@ -262,7 +262,7 @@ struct TaskDetailView: View {
                 TextField(active ? L.t("插话，它下一步就会看到；/ 看命令", "Add a message; it sees it at its next step. / for commands")
                                  : L.t("接着说（同一个会话）；/ 看命令", "Follow up (same session). / for commands"),
                           text: $draft, axis: .vertical)
-                    .lineLimit(1 ... 5).fieldStyle()
+                    .lineLimit(1 ... 5).composerField()
                     .textInputAutocapitalization(draft.hasPrefix("/") ? .never : .sentences)
                 if active && draft.isEmpty && attachments.isEmpty {
                     Button { Task { await watcher.interrupt() } } label: {
@@ -282,8 +282,7 @@ struct TaskDetailView: View {
                 }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(Theme.deep.ignoresSafeArea(edges: .bottom))
+        .composerBox()
     }
 }
 

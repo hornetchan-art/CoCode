@@ -45,7 +45,7 @@ import sys
 import time
 
 # Bump when the app depends on a change here; the app updates older copies.
-VERSION = 4
+VERSION = 5
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")
@@ -914,6 +914,74 @@ def cmd_setenv(arg=None):
     out({"ok": True, "set": sorted(k for k in ENV_KEYS if env.get(k))})
 
 
+REPOS = os.path.expanduser("~/repos")
+
+
+def git(args, cwd=None, stdin=None, timeout=60):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(["git"] + args, cwd=cwd, input=stdin, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def save_github_token(token):
+    """Replaces the github.com entry in git's credential helper (store if none is set),
+    so clone, pull and push work for tasks too."""
+    if not git(["config", "--global", "credential.helper"]).stdout.strip():
+        git(["config", "--global", "credential.helper", "store"])
+    git(["credential", "reject"], stdin="protocol=https\nhost=github.com\n\n")
+    git(["credential", "approve"],
+        stdin="protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n\n" % token)
+    store = os.path.expanduser("~/.git-credentials")
+    if os.path.exists(store):
+        os.chmod(store, 0o600)
+
+
+def cmd_clone(arg=None):
+    """Clones github.com/<owner>/<name> to ~/repos/<name>, or pulls it if it's already there.
+    The base64 JSON {repo, token?} comes on stdin (keeps the token out of `ps`) or as an argument."""
+    if arg is None:
+        import select
+        ready, _, _ = select.select([sys.stdin], [], [], 10)
+        if not ready:
+            fail("no input on stdin")
+        arg = sys.stdin.readline().strip()
+    req = decode_arg(arg)
+    repo = req.get("repo") or ""
+    parts = repo.split("/")
+    if (len(parts) != 2 or any(p in ("", ".", "..") or p.startswith("-") for p in parts)
+            or not all(c.isalnum() or c in "-_." for c in repo.replace("/", ""))):
+        fail("bad repo: " + repo)
+    if shutil.which("git") is None:
+        fail("git isn't installed on the server")
+    token = req.get("token") or ""
+    if token:
+        if any(c.isspace() for c in token):
+            fail("bad token")
+        save_github_token(token)
+    url = "https://github.com/%s.git" % repo
+    dest = os.path.join(REPOS, parts[1])
+    os.makedirs(REPOS, exist_ok=True)
+    try:
+        if os.path.isdir(os.path.join(dest, ".git")):
+            origin = git(["remote", "get-url", "origin"], cwd=dest).stdout.strip()
+            def bare(u):
+                u = u.lower().rstrip("/")
+                return u[:-4] if u.endswith(".git") else u
+            if bare(origin) != bare(url):
+                fail("%s already holds another repository (%s)" % (dest, origin or "no origin"))
+            pulled = git(["pull", "--ff-only"], cwd=dest, timeout=300)
+            warning = None if pulled.returncode == 0 else "git pull: " + (pulled.stderr or pulled.stdout).strip()[-400:]
+            out({"ok": True, "path": dest, "cloned": False, "warning": warning})
+            return
+        if os.path.exists(dest) and os.listdir(dest):
+            fail(dest + " exists and isn't a git repository")
+        cloned = git(["clone", "--", url, dest], timeout=600)
+    except subprocess.TimeoutExpired:
+        fail("git timed out")
+    if cloned.returncode != 0:
+        fail("git clone: " + (cloned.stderr or cloned.stdout).strip()[-400:])
+    out({"ok": True, "path": dest, "cloned": True, "warning": None})
+
+
 def cmd_file(task_id, name):
     directory = os.path.join(task_dir(task_id), "files")
     path = os.path.realpath(os.path.join(directory, name))
@@ -934,9 +1002,10 @@ def main():
         ("_supervise", 1): cmd_supervise, ("poll", 2): cmd_poll, ("answer", 3): cmd_answer,
         ("stop", 1): cmd_stop, ("list", 0): cmd_list, ("delete", 1): cmd_delete,
         ("ls", 1): cmd_ls, ("file", 2): cmd_file, ("setenv", 0): cmd_setenv, ("setenv", 1): cmd_setenv,
+        ("clone", 0): cmd_clone, ("clone", 1): cmd_clone,
     }
     if not args or (args[0], len(args) - 1) not in commands:
-        fail("usage: cocode-run version|start|follow|send|poll|answer|stop|list|delete|ls|file", 2)
+        fail("usage: cocode-run version|start|follow|send|poll|answer|stop|list|delete|ls|file|clone", 2)
     commands[(args[0], len(args) - 1)](*args[1:])
 
 

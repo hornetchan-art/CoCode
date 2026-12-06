@@ -55,6 +55,9 @@ struct ApprovalPrompt: Identifiable {
     let warning: String?
     /// When set, the user may allow this kind of step for the rest of the chat.
     var alwaysKey: String? = nil
+    /// When set, the card asks the user to type a secret (password, passphrase) with this
+    /// label; it goes straight to the server and never to the model.
+    var secretLabel: String? = nil
 }
 
 enum ApprovalDecision {
@@ -68,6 +71,8 @@ struct ChatTools {
     let tasks: TaskCenter
     /// Asks the user; returns true to go ahead.
     let ask: (ApprovalPrompt) async -> Bool
+    /// Asks the user to type a secret; nil if they declined.
+    let askSecret: (ApprovalPrompt) async -> String?
 
     /// Returns the tool_result content (a string or blocks) and whether it's an error.
     func run(name: String, input: JSONValue) async -> (JSONValue, Bool) {
@@ -141,20 +146,21 @@ struct ChatTools {
                 let command = input["command"]?.stringValue ?? ""
                 let timeout = input["timeout_seconds"]?.intValue ?? 120
                 guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (.string("Empty command."), true) }
-                let where_ = tasks.currentServer.map { "\($0.user)@\($0.host)" } ?? "VPS"
+                let target = try resolveServer(input)
+                let where_ = target.label
                 let background = input["background"] == .bool(true)
                 let title = background ? L.t("在 \(where_) 上后台运行", "Run in the background on \(where_)")
                                        : L.t("在 \(where_) 上运行命令", "Run a command on \(where_)")
                 guard await ask(ApprovalPrompt(title: title, detail: command,
-                                               warning: nil, alwaysKey: "vps_run_command")) else { return declined() }
-                browser.activity = L.t("在 VPS 上运行命令", "Running on the VPS")
+                                               warning: nil, alwaysKey: "vps_run_command" + target.key)) else { return declined() }
+                browser.activity = L.t("在 \(where_) 上运行命令", "Running on \(where_)")
                 defer { browser.activity = nil }
                 if background {
-                    let job = try await tasks.startJob(command)
+                    let job = try await tasks.startJob(command, on: target.server)
                     return (.string("Started background job \(job.id) (process group \(job.pid)). Check it with vps_job_output; "
                                     + "stop it with vps_run_command: kill -- -\(job.pid)"), false)
                 }
-                let (code, output) = try await tasks.shell(command, timeoutSeconds: timeout)
+                let (code, output) = try await tasks.shell(command, timeoutSeconds: timeout, on: target.server)
                 var text = output
                 if text.count > 12000 {
                     text = String(text.prefix(4000)) + "\n…[\(text.count - 10000) characters cut]…\n" + String(text.suffix(6000))
@@ -165,18 +171,52 @@ struct ChatTools {
             case "vps_job_output":
                 let id = input["job_id"]?.stringValue ?? ""
                 let tail = max(500, min(input["tail_bytes"]?.intValue ?? 8000, 60000))
-                let job = try await tasks.jobState(id: id, tailBytes: tail)
+                let job = try await tasks.jobState(id: id, tailBytes: tail, on: try resolveServer(input).server)
                 let state = job.running ? "running" : job.exitCode.map { "finished, exit \($0)" } ?? "stopped (killed, or the server restarted)"
                 return (.string("\(id): \(state)\(job.pid.map { ", process group \($0)" } ?? "")\nOutput (end):\n\(job.log)"), false)
+
+            case "vps_terminal":
+                let target = try resolveServer(input)
+                let name = input["name"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? "main"
+                if input["close"] == .bool(true) {
+                    try await tasks.closeTerminal(name, on: target.server)
+                    return (.string("Closed terminal \(name) on \(target.label)."), false)
+                }
+                var text = input["input"]?.stringValue ?? ""
+                if input["enter"] != .bool(false), !text.isEmpty, !text.hasSuffix("\n") { text += "\n" }
+                let keys = input["keys"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                var secret: String?
+                if let label = input["secret_prompt"]?.stringValue, !label.isEmpty {
+                    let why = text.isEmpty ? label : label + "\n\n" + L.t("先输入：", "First types: ") + text
+                    guard let typed = await askSecret(ApprovalPrompt(title: L.t("在 \(target.label) 的终端输入密码", "Type a secret in the terminal on \(target.label)"),
+                                                                     detail: why, warning: nil, secretLabel: label)) else { return declined() }
+                    secret = typed
+                } else if !text.isEmpty || !keys.isEmpty {
+                    let shown = ([text.trimmingCharacters(in: .newlines)].filter { !$0.isEmpty } + keys.map { "[\($0)]" }).joined(separator: " ")
+                    guard await ask(ApprovalPrompt(title: L.t("在 \(target.label) 的终端输入", "Type in the terminal on \(target.label)"),
+                                                   detail: shown, warning: nil, alwaysKey: "vps_run_command" + target.key)) else { return declined() }
+                }
+                var wait = 2.0
+                if case let .number(n)? = input["wait_seconds"] { wait = n }
+                browser.activity = L.t("终端 \(target.label)", "Terminal on \(target.label)")
+                defer { browser.activity = nil }
+                let screen = try await tasks.terminal(name, text: text.isEmpty ? nil : text, keys: keys, secret: secret,
+                                                      waitSeconds: wait,
+                                                      historyLines: input["history_lines"]?.intValue ?? 0, on: target.server)
+                var shownScreen = screen.screen
+                if shownScreen.count > 16000 { shownScreen = "…\n" + String(shownScreen.suffix(16000)) }
+                let head = "Terminal \(name) on \(target.label)\(screen.created ? " (new session)" : "") · running: \(screen.command) · cwd: \(screen.path)"
+                return (.string(head + "\n" + shownScreen), false)
 
             case "vps_read_file":
                 let path = input["path"]?.stringValue ?? ""
                 guard !path.isEmpty else { return (.string("Missing path."), true) }
-                guard await ask(ApprovalPrompt(title: L.t("读取 VPS 上的文件", "Read a file on the VPS"), detail: path,
-                                               warning: nil, alwaysKey: "vps_read_file")) else { return declined() }
+                let target = try resolveServer(input)
+                guard await ask(ApprovalPrompt(title: L.t("读取 \(target.label) 上的文件", "Read a file on \(target.label)"), detail: path,
+                                               warning: nil, alwaysKey: "vps_read_file" + target.key)) else { return declined() }
                 browser.activity = L.t("读取 \(path)", "Reading \(path)")
                 defer { browser.activity = nil }
-                let file = try await tasks.readFile(path, maxBytes: Self.maxFileBytes)
+                let file = try await tasks.readFile(path, maxBytes: Self.maxFileBytes, on: target.server)
                 let text = try Self.text(of: file, path: path, forEditing: false)
                 return (.string(Self.numbered(text, offset: input["offset"]?.intValue ?? 1, limit: input["limit"]?.intValue ?? 2000,
                                               cut: file.size > file.data.count ? file.size : nil)), false)
@@ -185,12 +225,13 @@ struct ChatTools {
                 let path = input["path"]?.stringValue ?? ""
                 let content = input["content"]?.stringValue ?? ""
                 guard !path.isEmpty else { return (.string("Missing path."), true) }
-                guard await ask(ApprovalPrompt(title: L.t("写入 VPS 上的文件", "Write a file on the VPS"),
+                let target = try resolveServer(input)
+                guard await ask(ApprovalPrompt(title: L.t("写入 \(target.label) 上的文件", "Write a file on \(target.label)"),
                                                detail: path + "\n\n" + Self.preview(content), warning: nil,
-                                               alwaysKey: "vps_write_file")) else { return declined() }
+                                               alwaysKey: "vps_write_file" + target.key)) else { return declined() }
                 browser.activity = L.t("写入 \(path)", "Writing \(path)")
                 defer { browser.activity = nil }
-                try await tasks.writeFile(path, data: Data(content.utf8))
+                try await tasks.writeFile(path, data: Data(content.utf8), on: target.server)
                 return (.string("Wrote \(path) (\(content.utf8.count) bytes)."), false)
 
             case "vps_edit_file":
@@ -200,7 +241,8 @@ struct ChatTools {
                 let all = input["replace_all"] == .bool(true)
                 guard !path.isEmpty, !old.isEmpty else { return (.string("Missing path or old_text."), true) }
                 guard old != new else { return (.string("old_text and new_text are the same."), true) }
-                let file = try await tasks.readFile(path, maxBytes: Self.maxFileBytes)
+                let target = try resolveServer(input)
+                let file = try await tasks.readFile(path, maxBytes: Self.maxFileBytes, on: target.server)
                 let text = try Self.text(of: file, path: path, forEditing: true)
                 let count = text.components(separatedBy: old).count - 1
                 if count == 0 { return (.string("old_text wasn't found in \(path). Read the file again and copy the text exactly."), true) }
@@ -211,11 +253,11 @@ struct ChatTools {
                                   : text.replacingCharacters(in: text.range(of: old)!, with: new)
                 let diff = old.components(separatedBy: "\n").map { "- " + $0 } + new.components(separatedBy: "\n").map { "+ " + $0 }
                 let detail = path + (count > 1 ? L.t("（\(count) 处）", " (\(count) places)") : "") + "\n\n" + Self.preview(diff.joined(separator: "\n"))
-                guard await ask(ApprovalPrompt(title: L.t("修改 VPS 上的文件", "Edit a file on the VPS"), detail: detail, warning: nil,
-                                               alwaysKey: "vps_write_file")) else { return declined() }
+                guard await ask(ApprovalPrompt(title: L.t("修改 \(target.label) 上的文件", "Edit a file on \(target.label)"), detail: detail, warning: nil,
+                                               alwaysKey: "vps_write_file" + target.key)) else { return declined() }
                 browser.activity = L.t("修改 \(path)", "Editing \(path)")
                 defer { browser.activity = nil }
-                try await tasks.writeFile(path, data: Data(updated.utf8))
+                try await tasks.writeFile(path, data: Data(updated.utf8), on: target.server)
                 return (.string("Edited \(path): replaced \(count) occurrence\(count == 1 ? "" : "s")."), false)
 
             case "run_shortcut":
@@ -284,6 +326,15 @@ struct ChatTools {
         } catch {
             return (.string(error.localizedDescription), true)
         }
+    }
+
+    /// The server a vps_* call names (default: the current one), how to show it, and a
+    /// suffix that keeps "allow for this chat" separate per server.
+    private func resolveServer(_ input: JSONValue) throws -> (server: Server?, label: String, key: String) {
+        let server = try tasks.server(named: input["server"]?.stringValue)
+        let label = server.map { "\($0.user)@\($0.host)" } ?? "VPS"
+        let key = server == nil || server?.id == tasks.currentServer?.id ? "" : ":" + (server?.id.uuidString ?? "")
+        return (server, label, key)
     }
 
     private func github() throws -> GitHubClient {

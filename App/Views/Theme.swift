@@ -99,8 +99,27 @@ struct FieldStyle: ViewModifier {
     }
 }
 
+/// The bottom input area of the chat and task screens: one rounded box around the
+/// options, attachments, text field and buttons.
+struct ComposerBox: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 20).fill(Theme.deep))
+            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Theme.faint, lineWidth: 1))
+            .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 8)
+    }
+}
+
 extension View {
     func fieldStyle() -> some View { modifier(FieldStyle()) }
+
+    func composerBox() -> some View { modifier(ComposerBox()) }
+
+    /// A text field inside the composer box, which already draws the border.
+    func composerField() -> some View {
+        font(Theme.text(15)).padding(.horizontal, 4).padding(.vertical, 9)
+    }
 
     /// Full-width page with the page color behind it, like every Vpin screen.
     func pageStyle() -> some View {

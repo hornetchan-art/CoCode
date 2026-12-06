@@ -116,6 +116,13 @@ struct TaskTranscript {
             if !success, text == nil {
                 text = (event["errors"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: "\n")
             }
+            // The result repeats Claude Code's last message, which is already shown above.
+            let trimmed = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let shown = text.map(trimmed), !shown.isEmpty,
+               let lastText = rows.reversed().lazy.compactMap({ row -> String? in if case let .text(t) = row { return t }; return nil }).first,
+               trimmed(lastText) == shown {
+                text = nil
+            }
             rows.append(.result(success: success, text: text, costUsd: cost, seconds: seconds))
         default:
             break

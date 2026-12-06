@@ -26,7 +26,7 @@ final class ChatEngine: ObservableObject {
 
     let browser: BrowserController
     let tasks: TaskCenter
-    private var approvalContinuation: CheckedContinuation<Bool, Never>?
+    private var approvalContinuation: CheckedContinuation<String?, Never>?
     private var pendingAlwaysKey: String?
     private var pendingApprovalChat: UUID?
     /// Steps the user allowed for the rest of a chat, by conversation.
@@ -155,6 +155,11 @@ final class ChatEngine: ObservableObject {
     }
 
     func answer(_ decision: ApprovalDecision) {
+        answer(decision, secret: nil)
+    }
+
+    /// For a secret prompt, `secret` is what the user typed (allow) or nil (deny).
+    func answer(_ decision: ApprovalDecision, secret: String?) {
         // Remembered for the chat that asked, even if the user switched chats meanwhile.
         if decision == .allowForChat, let key = pendingAlwaysKey, let id = pendingApprovalChat {
             allowedForChat[id, default: []].insert(key)
@@ -162,14 +167,27 @@ final class ChatEngine: ObservableObject {
         pendingApproval = nil
         pendingAlwaysKey = nil
         pendingApprovalChat = nil
-        approvalContinuation?.resume(returning: decision != .deny)
+        approvalContinuation?.resume(returning: decision == .deny ? nil : (secret ?? ""))
         approvalContinuation = nil
     }
 
     private func ask(_ prompt: ApprovalPrompt, in id: UUID) async -> Bool {
         if Task.isCancelled { return false }
-        if let key = prompt.alwaysKey, allowedForChat[id]?.contains(key) == true { return true }
-        return await withCheckedContinuation { continuation in
+        if prompt.secretLabel == nil, let key = prompt.alwaysKey, allowedForChat[id]?.contains(key) == true { return true }
+        return await prompted(prompt, in: id) != nil
+    }
+
+    /// What the user typed for a secret prompt, or nil if they declined.
+    private func askSecret(_ prompt: ApprovalPrompt, in id: UUID) async -> String? {
+        if Task.isCancelled { return nil }
+        var prompt = prompt
+        prompt.alwaysKey = nil
+        if prompt.secretLabel == nil { prompt.secretLabel = L.t("密码", "Password") }
+        return await prompted(prompt, in: id)
+    }
+
+    private func prompted(_ prompt: ApprovalPrompt, in id: UUID) async -> String? {
+        await withCheckedContinuation { continuation in
             pendingApprovalChat = id
             pendingAlwaysKey = prompt.alwaysKey
             approvalContinuation = continuation
@@ -198,9 +216,13 @@ final class ChatEngine: ObservableObject {
         let hasVPS = tasks.currentServer != nil
         let hasGitHub = GitHubClient() != nil
         let shortcutList = ShortcutBridge.shared.shortcuts
+        let current = tasks.currentServer
+        let serverList = ([current].compactMap { $0 } + tasks.servers.filter { $0.id != current?.id })
+            .map { $0.name.isEmpty ? "\($0.user)@\($0.host)" : "\($0.name) (\($0.user)@\($0.host))" }
         let tools = ToolDefinitions.browser + ToolDefinitions.shortcuts + (hasVPS ? ToolDefinitions.vps : [])
             + (hasGitHub ? ToolDefinitions.github : [])
-        let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0, in: id) ?? false })
+        let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0, in: id) ?? false },
+                               askSecret: { [weak self] in await self?.askSecret($0, in: id) })
 
         for _ in 0 ..< Self.maxRounds {
             await compact(id, client: client, force: false)
@@ -213,7 +235,8 @@ final class ChatEngine: ObservableObject {
             reply = try await client.stream(model: activeModel,
                                                 system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel, shortcuts: shortcutList, hasGitHub: hasGitHub,
                                                                                  vpsUser: tasks.currentServer?.user,
-                                                                                 phoneKey: tasks.currentServer.map { _ in SSHKeys.publicKeyLine }),
+                                                                                 phoneKey: tasks.currentServer.map { _ in SSHKeys.publicKeyLine },
+                                                                                 servers: serverList),
                                                 messages: conversation.apiMessages(), tools: tools) { [weak self] delta in
                     self?.streamingText += delta
                 }

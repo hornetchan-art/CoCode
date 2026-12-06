@@ -18,7 +18,8 @@ struct ChatView: View {
             VStack(spacing: 0) {
                 messages
                 if let prompt = chat.pendingApproval {
-                    ApprovalCard(prompt: prompt, onAnswer: chat.answer)
+                    ApprovalCard(prompt: prompt, onAnswer: { chat.answer($0, secret: $1) })
+                        .id(prompt.id)
                         .padding(.horizontal, 14)
                         .padding(.bottom, 8)
                 }
@@ -198,7 +199,7 @@ struct ChatView: View {
                 TextField(L.t("说点什么", "Message"), text: $draft, axis: .vertical)
                     .lineLimit(1 ... 6)
                     .focused($focused)
-                    .fieldStyle()
+                    .composerField()
                 if chat.busy {
                     Button { chat.cancel() } label: {
                         Image(systemName: "stop.circle.fill").font(.system(size: 30))
@@ -215,19 +216,12 @@ struct ChatView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Theme.deep.ignoresSafeArea(edges: .bottom))
+        .composerBox()
         .sheet(isPresented: $pickingModel) { ModelPicker() }
     }
 
     private var conversationMenu: some View {
         Menu {
-            if !chat.models.isEmpty {
-                Picker(L.t("模型", "Model"), selection: $chat.model) {
-                    ForEach(chat.models) { Text($0.name).tag($0.id) }
-                }
-            }
             Section(L.t("对话", "Chats")) {
                 ForEach(chat.conversations.prefix(30)) { conversation in
                     Button {
@@ -305,7 +299,8 @@ struct ToolRow: View {
 /// "May the assistant do this?" with allow and deny.
 struct ApprovalCard: View {
     let prompt: ApprovalPrompt
-    let onAnswer: (ApprovalDecision) -> Void
+    let onAnswer: (ApprovalDecision, String?) -> Void
+    @State private var secret = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -314,18 +309,28 @@ struct ApprovalCard: View {
                 Text(L.t("需要你确认：", "Needs your OK: ") + prompt.title).font(Theme.display(15))
             }
             ScrollView {
-                Text(prompt.detail).font(["vps_run_command", "vps_write_file", "vps_read_file"].contains(prompt.alwaysKey ?? "") ? Theme.mono(13) : Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
+                Text(prompt.detail).font(["vps_run_command", "vps_write_file", "vps_read_file"].contains { (prompt.alwaysKey ?? "").hasPrefix($0) } ? Theme.mono(13) : Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
             .frame(maxHeight: 160)
             if let warning = prompt.warning {
                 Text(warning).font(Theme.text(13)).foregroundStyle(Theme.orange)
             }
+            if let label = prompt.secretLabel {
+                SecureField(label, text: $secret)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .textContentType(.password).fieldStyle()
+                Text(L.t("直接发到服务器，AI 看不到。", "Goes straight to the server; the AI never sees it."))
+                    .font(Theme.text(12)).foregroundStyle(Theme.haze)
+            }
             HStack {
-                Button(L.t("不行", "Deny")) { onAnswer(.deny) }.buttonStyle(PillButtonStyle())
-                Button(L.t("可以", "Allow")) { onAnswer(.allow) }.buttonStyle(PillButtonStyle(filled: true))
+                Button(L.t("不行", "Deny")) { onAnswer(.deny, nil) }.buttonStyle(PillButtonStyle())
+                Button(prompt.secretLabel == nil ? L.t("可以", "Allow") : L.t("发送", "Send")) {
+                    onAnswer(.allow, prompt.secretLabel == nil ? nil : secret)
+                }
+                .buttonStyle(PillButtonStyle(filled: true))
                 if prompt.alwaysKey != nil {
-                    Button(L.t("这个对话都允许", "Allow for this chat")) { onAnswer(.allowForChat) }.buttonStyle(PillButtonStyle())
+                    Button(L.t("这个对话都允许", "Allow for this chat")) { onAnswer(.allowForChat, nil) }.buttonStyle(PillButtonStyle())
                 }
             }
         }
@@ -334,7 +339,6 @@ struct ApprovalCard: View {
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.yellow.opacity(0.6), lineWidth: 1))
     }
 }
-
 
 /// Searchable model list; a typed name can be used even if it isn't listed.
 struct ModelPicker: View {

@@ -136,6 +136,10 @@ struct NewTaskSheet: View {
     @State private var starting = false
     @State private var error: String?
     @State private var listing: FolderListing?
+    @State private var repos: [GitHubClient.Repo]?
+    @State private var repoFilter = ""
+    @State private var cloning: String?
+    @State private var notice: String?
 
     var body: some View {
         NavigationStack {
@@ -151,7 +155,12 @@ struct NewTaskSheet: View {
                                 HStack { ForEach(recent, id: \.self) { f in Button(f) { folder = f }.buttonStyle(PillButtonStyle(filled: f == folder)) } }
                             }
                         }
-                        folderBrowser
+                        VStack(alignment: .leading, spacing: 8) {
+                            folderBrowser
+                            if repos == nil { githubButton }
+                        }
+                        repoPicker
+                        if let notice { Text(notice).font(Theme.text(12.5)).foregroundStyle(Theme.haze) }
                     }
                     section(L.t("要做什么", "What to do")) {
                         TextField(L.t("比如：修好登录页的报错，跑一遍测试，提交到新分支并推送", "e.g. Fix the login page error, run the tests, commit to a new branch and push"),
@@ -260,6 +269,73 @@ struct NewTaskSheet: View {
         } else {
             Button(L.t("浏览服务器上的目录", "Browse folders on the server")) { Task { await browse(folder) } }
                 .buttonStyle(PillButtonStyle())
+        }
+    }
+
+    private var githubButton: some View {
+        Button { Task { await loadRepos() } } label: { Label(L.t("从 GitHub 选仓库", "From GitHub"), systemImage: "arrow.down.circle") }
+            .buttonStyle(PillButtonStyle())
+    }
+
+    @ViewBuilder
+    private var repoPicker: some View {
+        if let repos {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    TextField(L.t("筛选仓库", "Filter repositories"), text: $repoFilter)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().font(Theme.text(14))
+                    Button { self.repos = nil; repoFilter = "" } label: { Image(systemName: "xmark") }
+                }
+                let shown = repos.filter { repoFilter.isEmpty || $0.fullName.localizedCaseInsensitiveContains(repoFilter) }
+                ForEach(shown.prefix(40)) { repo in
+                    Button { Task { await clone(repo.fullName) } } label: {
+                        HStack {
+                            Image(systemName: repo.isPrivate ? "lock" : "book.closed")
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(repo.fullName).font(Theme.text(14))
+                                if let d = repo.description, !d.isEmpty {
+                                    Text(d).font(Theme.text(12)).foregroundStyle(Theme.haze).lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            if cloning == repo.fullName { ProgressView() }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(cloning != nil)
+                }
+                Text(L.t("选中后服务器会把仓库 clone 到 ~/repos/<名字>（已有就 git pull），并保存你的 GitHub token 供任务推送。",
+                         "The server clones it to ~/repos/<name> (or pulls if it's there) and keeps your GitHub token so tasks can push."))
+                    .font(Theme.text(12)).foregroundStyle(Theme.haze)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.wash))
+        }
+    }
+
+    private func loadRepos() async {
+        guard let client = GitHubClient() else {
+            error = L.t("还没连接 GitHub，先在“设置 → GitHub”里填 token。", "GitHub isn't connected. Add a token in Settings → GitHub.")
+            return
+        }
+        do { repos = try await client.repos(); error = nil } catch { self.error = error.localizedDescription }
+    }
+
+    private func clone(_ repo: String) async {
+        cloning = repo
+        defer { cloning = nil }
+        do {
+            let result = try await tasks.clone(repo: repo)
+            folder = result.path
+            listing = nil
+            repos = nil
+            repoFilter = ""
+            error = nil
+            notice = (result.cloned ? L.t("已 clone 到 ", "Cloned to ") : L.t("已更新 ", "Updated ")) + result.path
+                + (result.warning.map { "\n" + $0 } ?? "")
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 

@@ -25,6 +25,70 @@ struct RemoteRunner {
                                      idempotent: false)
     }
 
+    // MARK: - Interactive terminal for the chat assistant (tmux, plain shell)
+
+    struct TerminalScreen {
+        var screen: String
+        /// The program in the foreground (bash, vim, ssh, …).
+        var command: String
+        var path: String
+        var created: Bool
+    }
+
+    /// Types into (or just reads) a tmux session that keeps running between calls, so
+    /// cd, environment, ssh to other hosts, prompts and full-screen programs all work.
+    /// `keys` are tmux key names (Enter, C-c, Up, …). A secret goes in through stdin and
+    /// a tmux buffer, so it never appears in a process list or in the returned text.
+    func terminal(name: String, text: String?, keys: [String], secret: String?, waitSeconds: Double,
+                  historyLines: Int) async throws -> TerminalScreen {
+        let session = "cocode-" + String(name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(32))
+        guard session != "cocode-" else { throw SSHError.remote("bad terminal name") }
+        guard keys.allSatisfy({ $0.range(of: "^[A-Za-z0-9-]{1,12}$", options: .regularExpression) != nil }) else {
+            throw SSHError.remote("Keys must be tmux key names like Enter, C-c, Up, Tab, Escape, BSpace.")
+        }
+        var lines = ["command -v tmux >/dev/null || { echo __cocode_no_tmux; exit 3; }",
+                     "S='\(session)'; T=\"=$S:\"; new=0",
+                     "tmux has-session -t \"=$S\" 2>/dev/null || { cd ~ && tmux new-session -d -s \"$S\" -x 200 -y 50 && new=1 && sleep 0.6; }"]
+        if let text, !text.isEmpty {
+            let b64 = Data(text.utf8).base64EncodedString()
+            lines.append("t=$(printf %s '\(b64)' | base64 -d; echo x); tmux send-keys -t \"$T\" -l -- \"${t%x}\"")
+        }
+        if secret != nil {
+            lines.append("IFS= read -r s; printf %s \"$s\" | base64 -d | tmux load-buffer -b cocode-secret - && tmux paste-buffer -d -b cocode-secret -t \"$T\"; unset s; tmux send-keys -t \"$T\" Enter")
+        }
+        for key in keys { lines.append("tmux send-keys -t \"$T\" \(key)") }
+        let wait = max(0.3, min(waitSeconds, 60))
+        // Wait until the screen stops changing (or the time is up).
+        lines.append("""
+        end=$(( $(date +%s) + \(Int(wait.rounded(.up))) )); prev=; sleep 0.3
+        while :; do cur=$(tmux capture-pane -p -t "$T" | cksum); [ "$cur" = "$prev" ] && break; prev=$cur; [ $(date +%s) -ge $end ] && break; sleep 0.5; done
+        """)
+        lines.append("echo \"__cocode_meta $new $(tmux display -p -t \"$T\" '#{pane_current_command}|#{pane_current_path}')\"")
+        lines.append("tmux capture-pane -p -J -t \"$T\" -S -\(max(0, min(historyLines, 3000)))")
+        let typed = (text?.isEmpty == false) || secret != nil || !keys.isEmpty
+        let input = secret.map { Data($0.utf8).base64EncodedString() + "\n" }
+        let output = try await self.session.run(lines.joined(separator: "\n"), input: input, idempotent: !typed)
+        if output.stdout.contains("__cocode_no_tmux") {
+            throw SSHError.remote("tmux isn't installed on this server. Install it as root (apt-get install -y tmux, dnf install -y tmux, …) with vps_run_command, or ask the user to.")
+        }
+        guard let metaRange = output.stdout.range(of: "__cocode_meta ") else {
+            throw SSHError.remote(output.stderr.isEmpty ? String(output.stdout.prefix(400)) : output.stderr)
+        }
+        let rest = output.stdout[metaRange.upperBound...]
+        let metaLine = rest.prefix { $0 != "\n" }
+        var screen = String(rest.dropFirst(metaLine.count + 1))
+        while screen.hasSuffix("\n") || screen.hasSuffix(" ") { screen.removeLast() }
+        let parts = metaLine.split(separator: " ", maxSplits: 1)
+        let info = (parts.count > 1 ? String(parts[1]) : "").split(separator: "|", maxSplits: 1).map(String.init)
+        return TerminalScreen(screen: screen, command: info.first ?? "", path: info.count > 1 ? info[1] : "",
+                              created: parts.first == "1")
+    }
+
+    func closeTerminal(name: String) async throws {
+        let session = "cocode-" + String(name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(32))
+        _ = try await self.session.run("tmux kill-session -t '=\(session)' 2>/dev/null; true")
+    }
+
     // MARK: - Files and background jobs for the chat assistant (plain shell, no CoCode scripts needed)
 
     /// A path for the remote shell: single-quoted, with a leading ~ turned into $HOME.
@@ -144,7 +208,7 @@ struct RemoteRunner {
     }
 
     /// cocode-run version this app needs (server/cocode-run VERSION).
-    static let requiredVersion = 4
+    static let requiredVersion = 5
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
     /// Replaces ~/.cocode/bin's scripts with the current ones from GitHub. Fast; leaves
@@ -241,6 +305,39 @@ struct RemoteRunner {
 
     func folders(at path: String) async throws -> FolderListing {
         try await call("ls", payload: ["path": .string(path)])
+    }
+
+    struct CloneResult: Decodable {
+        var path: String
+        var cloned: Bool
+        var warning: String?
+    }
+
+    /// Clones github.com/<repo> to ~/repos/<name> on the server, or pulls it if it's there.
+    /// The token (if any) is saved in the server's git credentials so tasks can push;
+    /// it travels on stdin, out of the process list.
+    func clone(repo: String, token: String?) async throws -> CloneResult {
+        var payload: [String: JSONValue] = ["repo": .string(repo)]
+        if let token, !token.isEmpty { payload["token"] = .string(token) }
+        let encoded = Self.encode(payload)
+        var output = try await session.run(Self.runner + " clone", input: encoded + "\n", idempotent: false)
+        var text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains("usage:") {
+            // An older cocode-run without clone.
+            try await updateScripts()
+            output = try await session.run(Self.runner + " clone", input: encoded + "\n", idempotent: false)
+            text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if text.contains("no input on stdin") {
+            output = try await session.run(Self.runner + " clone " + encoded, idempotent: false)
+            text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let data = Data(text.utf8)
+        if let remote = try? JSONDecoder().decode(RemoteError.self, from: data) { throw SSHError.remote(remote.error) }
+        guard let result = try? JSONDecoder().decode(CloneResult.self, from: data) else {
+            throw SSHError.remote(output.stderr.isEmpty ? (text.isEmpty ? "exit \(output.exitCode)" : text) : output.stderr)
+        }
+        return result
     }
 
     func file(id: String, name: String) async throws -> Data {
