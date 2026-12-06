@@ -314,7 +314,7 @@ struct ApprovalCard: View {
                 Text(L.t("需要你确认：", "Needs your OK: ") + prompt.title).font(Theme.display(15))
             }
             ScrollView {
-                Text(prompt.detail).font(prompt.alwaysKey == "vps_run_command" ? Theme.mono(13) : Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
+                Text(prompt.detail).font(["vps_run_command", "vps_write_file", "vps_read_file"].contains(prompt.alwaysKey ?? "") ? Theme.mono(13) : Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
             .frame(maxHeight: 160)

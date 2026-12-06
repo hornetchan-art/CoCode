@@ -142,10 +142,18 @@ struct ChatTools {
                 let timeout = input["timeout_seconds"]?.intValue ?? 120
                 guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return (.string("Empty command."), true) }
                 let where_ = tasks.currentServer.map { "\($0.user)@\($0.host)" } ?? "VPS"
-                guard await ask(ApprovalPrompt(title: L.t("在 \(where_) 上运行命令", "Run a command on \(where_)"), detail: command,
+                let background = input["background"] == .bool(true)
+                let title = background ? L.t("在 \(where_) 上后台运行", "Run in the background on \(where_)")
+                                       : L.t("在 \(where_) 上运行命令", "Run a command on \(where_)")
+                guard await ask(ApprovalPrompt(title: title, detail: command,
                                                warning: nil, alwaysKey: "vps_run_command")) else { return declined() }
                 browser.activity = L.t("在 VPS 上运行命令", "Running on the VPS")
                 defer { browser.activity = nil }
+                if background {
+                    let job = try await tasks.startJob(command)
+                    return (.string("Started background job \(job.id) (process group \(job.pid)). Check it with vps_job_output; "
+                                    + "stop it with vps_run_command: kill -- -\(job.pid)"), false)
+                }
                 let (code, output) = try await tasks.shell(command, timeoutSeconds: timeout)
                 var text = output
                 if text.count > 12000 {
@@ -153,6 +161,62 @@ struct ChatTools {
                 }
                 let note = code == 124 ? " (timed out after \(timeout) s)" : ""
                 return (.string("exit \(code)\(note)\n\(text)"), code != 0)
+
+            case "vps_job_output":
+                let id = input["job_id"]?.stringValue ?? ""
+                let tail = max(500, min(input["tail_bytes"]?.intValue ?? 8000, 60000))
+                let job = try await tasks.jobState(id: id, tailBytes: tail)
+                let state = job.running ? "running" : job.exitCode.map { "finished, exit \($0)" } ?? "stopped (killed, or the server restarted)"
+                return (.string("\(id): \(state)\(job.pid.map { ", process group \($0)" } ?? "")\nOutput (end):\n\(job.log)"), false)
+
+            case "vps_read_file":
+                let path = input["path"]?.stringValue ?? ""
+                guard !path.isEmpty else { return (.string("Missing path."), true) }
+                guard await ask(ApprovalPrompt(title: L.t("读取 VPS 上的文件", "Read a file on the VPS"), detail: path,
+                                               warning: nil, alwaysKey: "vps_read_file")) else { return declined() }
+                browser.activity = L.t("读取 \(path)", "Reading \(path)")
+                defer { browser.activity = nil }
+                let file = try await tasks.readFile(path, maxBytes: Self.maxFileBytes)
+                let text = try Self.text(of: file, path: path, forEditing: false)
+                return (.string(Self.numbered(text, offset: input["offset"]?.intValue ?? 1, limit: input["limit"]?.intValue ?? 2000,
+                                              cut: file.size > file.data.count ? file.size : nil)), false)
+
+            case "vps_write_file":
+                let path = input["path"]?.stringValue ?? ""
+                let content = input["content"]?.stringValue ?? ""
+                guard !path.isEmpty else { return (.string("Missing path."), true) }
+                guard await ask(ApprovalPrompt(title: L.t("写入 VPS 上的文件", "Write a file on the VPS"),
+                                               detail: path + "\n\n" + Self.preview(content), warning: nil,
+                                               alwaysKey: "vps_write_file")) else { return declined() }
+                browser.activity = L.t("写入 \(path)", "Writing \(path)")
+                defer { browser.activity = nil }
+                try await tasks.writeFile(path, data: Data(content.utf8))
+                return (.string("Wrote \(path) (\(content.utf8.count) bytes)."), false)
+
+            case "vps_edit_file":
+                let path = input["path"]?.stringValue ?? ""
+                let old = input["old_text"]?.stringValue ?? ""
+                let new = input["new_text"]?.stringValue ?? ""
+                let all = input["replace_all"] == .bool(true)
+                guard !path.isEmpty, !old.isEmpty else { return (.string("Missing path or old_text."), true) }
+                guard old != new else { return (.string("old_text and new_text are the same."), true) }
+                let file = try await tasks.readFile(path, maxBytes: Self.maxFileBytes)
+                let text = try Self.text(of: file, path: path, forEditing: true)
+                let count = text.components(separatedBy: old).count - 1
+                if count == 0 { return (.string("old_text wasn't found in \(path). Read the file again and copy the text exactly."), true) }
+                if count > 1, !all {
+                    return (.string("old_text appears \(count) times in \(path). Add surrounding lines to make it unique, or set replace_all."), true)
+                }
+                let updated = all ? text.replacingOccurrences(of: old, with: new)
+                                  : text.replacingCharacters(in: text.range(of: old)!, with: new)
+                let diff = old.components(separatedBy: "\n").map { "- " + $0 } + new.components(separatedBy: "\n").map { "+ " + $0 }
+                let detail = path + (count > 1 ? L.t("（\(count) 处）", " (\(count) places)") : "") + "\n\n" + Self.preview(diff.joined(separator: "\n"))
+                guard await ask(ApprovalPrompt(title: L.t("修改 VPS 上的文件", "Edit a file on the VPS"), detail: detail, warning: nil,
+                                               alwaysKey: "vps_write_file")) else { return declined() }
+                browser.activity = L.t("修改 \(path)", "Editing \(path)")
+                defer { browser.activity = nil }
+                try await tasks.writeFile(path, data: Data(updated.utf8))
+                return (.string("Edited \(path): replaced \(count) occurrence\(count == 1 ? "" : "s")."), false)
 
             case "run_shortcut":
                 let name = (input["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -226,6 +290,62 @@ struct ChatTools {
             throw GitHubClient.Failure(message: "GitHub isn't connected. Ask the user to add a token in Settings → GitHub.")
         }
         return client
+    }
+
+    // MARK: - VPS files
+
+    /// Largest file the chat reads or edits.
+    private static let maxFileBytes = 4_000_000
+
+    private struct FileProblem: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// The file as UTF-8 text. A read cut at maxFileBytes may end mid-character, so up to
+    /// three trailing bytes are dropped; editing a cut file isn't allowed.
+    private static func text(of file: RemoteRunner.RemoteFile, path: String, forEditing: Bool) throws -> String {
+        let cut = file.size > file.data.count
+        if cut, forEditing {
+            throw FileProblem(errorDescription: "\(path) is \(file.size) bytes, too large to edit here; use vps_run_command (for example sed or a script).")
+        }
+        if file.data.contains(0) {
+            throw FileProblem(errorDescription: "\(path) looks like a binary file; inspect it with vps_run_command (file, xxd, …).")
+        }
+        for drop in 0...(cut ? 3 : 0) where file.data.count >= drop {
+            if let text = String(data: file.data.dropLast(drop), encoding: .utf8) { return text }
+        }
+        throw FileProblem(errorDescription: "\(path) isn't UTF-8 text; inspect it with vps_run_command (file, iconv, …).")
+    }
+
+    /// Lines offset..<offset+limit, numbered like cat -n; very long lines are shortened.
+    private static func numbered(_ text: String, offset: Int, limit: Int, cut: Int?) -> String {
+        var lines = text.components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        if lines.isEmpty { return "(empty file)" }
+        let start = max(1, offset), count = max(1, min(limit, 5000))
+        guard start <= lines.count else { return "The file has only \(lines.count) lines." }
+        let end = min(lines.count, start + count - 1)
+        var out = ""
+        var budget = 120_000
+        var last = start - 1
+        for n in start...end {
+            var line = lines[n - 1]
+            if line.hasSuffix("\r") { line.removeLast() }
+            if line.count > 2000 { line = String(line.prefix(2000)) + "…[line cut]" }
+            budget -= line.count
+            if budget < 0, n > start { break }
+            out += String(format: "%6ld\t", n) + line + "\n"
+            last = n
+        }
+        if last < lines.count {
+            out += "…[lines \(last + 1)-\(lines.count) not shown; read on with offset \(last + 1)]"
+        }
+        if let cut { out += "\n…[only the first \(maxFileBytes) of \(cut) bytes were read; use vps_run_command for the rest]" }
+        return out
+    }
+
+    private static func preview(_ text: String) -> String {
+        text.count > 3000 ? String(text.prefix(3000)) + "\n…" : text
     }
 
     private func declined() -> (JSONValue, Bool) {

@@ -114,6 +114,32 @@ final class TaskCenter: ObservableObject {
         return (code, text + result.stderr)
     }
 
+    func readFile(_ path: String, maxBytes: Int) async throws -> RemoteRunner.RemoteFile {
+        let (server, runner) = try currentRunner()
+        defer { Task { await recordHostKey(for: server) } }
+        return try await runner.readFile(path, maxBytes: maxBytes)
+    }
+
+    func writeFile(_ path: String, data: Data) async throws {
+        let (server, runner) = try currentRunner()
+        defer { Task { await recordHostKey(for: server) } }
+        try await runner.writeFile(path, data: data)
+    }
+
+    /// Starts a detached command; returns its job id and process group id.
+    func startJob(_ command: String) async throws -> (id: String, pid: Int) {
+        let (server, runner) = try currentRunner()
+        defer { Task { await recordHostKey(for: server) } }
+        let id = "job-" + UUID().uuidString.prefix(8).lowercased()
+        return (id, try await runner.startJob(id: id, command: command))
+    }
+
+    func jobState(id: String, tailBytes: Int) async throws -> RemoteRunner.JobState {
+        let (server, runner) = try currentRunner()
+        defer { Task { await recordHostKey(for: server) } }
+        return try await runner.jobState(id: id, tailBytes: tailBytes)
+    }
+
     func createUser(on server: Server, name: String) async throws {
         try await runner(for: server).createUser(name, publicKey: SSHKeys.publicKeyLine)
     }

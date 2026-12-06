@@ -23,13 +23,38 @@ enum ToolDefinitions {
             Run a shell command on the user's VPS over SSH, as the logged-in user, in a login bash. The user \
             approves each command (or all commands for this chat). Returns the exit code and combined \
             stdout/stderr (long output is cut). Use it to inspect the server, install software and fix setup \
-            problems. Commands time out (default 120 s, max 1800 s); for longer jobs start them with \
-            `nohup … > ~/job.log 2>&1 &` and check the log with later commands. Nothing is interactive: \
-            use -y flags, and sudo only works if it needs no password.
+            problems. Commands time out (default 120 s, max 1800 s). For longer jobs (builds, installs, \
+            servers) set background: true; it returns a job id right away and the job keeps running after the \
+            app closes; follow it with vps_job_output. Nothing is interactive: use -y flags, and sudo only \
+            works if it needs no password. To read or change files, prefer vps_read_file, vps_write_file and \
+            vps_edit_file over cat, sed or heredocs.
             """,
              ["command": ["type": "string", "description": "Shell commands to run (bash)"],
-              "timeout_seconds": ["type": "integer", "description": "Default 120, max 1800"]],
+              "timeout_seconds": ["type": "integer", "description": "Default 120, max 1800 (ignored with background)"],
+              "background": ["type": "boolean", "description": "Run detached and return a job id"]],
              required: ["command"]),
+        tool("vps_job_output", "Check a background job from vps_run_command: running or finished, its exit code, and the end of its output.",
+             ["job_id": ["type": "string"],
+              "tail_bytes": ["type": "integer", "description": "How much of the output's end to return; default 8000, max 60000"]],
+             required: ["job_id"]),
+        tool("vps_read_file", """
+            Read a text file on the VPS. Returns numbered lines (like cat -n). Paths may start with ~. \
+            Reads up to 2000 lines from offset; use offset to page through longer files.
+            """,
+             ["path": ["type": "string"],
+              "offset": ["type": "integer", "description": "First line to return, from 1"],
+              "limit": ["type": "integer", "description": "Number of lines; default 2000"]],
+             required: ["path"]),
+        tool("vps_write_file", "Create or replace a whole file on the VPS (parent folders are created). The user approves. For small changes to an existing file use vps_edit_file.",
+             ["path": ["type": "string"], "content": ["type": "string", "description": "Full new content"]],
+             required: ["path", "content"]),
+        tool("vps_edit_file", """
+            Replace exact text in a file on the VPS. old_text must match the file exactly (including \
+            indentation) and be unique unless replace_all is true; read the file first. The user approves.
+            """,
+             ["path": ["type": "string"], "old_text": ["type": "string"], "new_text": ["type": "string"],
+              "replace_all": ["type": "boolean"]],
+             required: ["path", "old_text", "new_text"]),
         tool("vps_list_folders", "List folders on the user's VPS, to pick where a coding task should run.",
              ["path": ["type": "string", "description": "Folder to list; defaults to the home folder"]]),
         tool("vps_start_task", """
@@ -128,7 +153,8 @@ enum ToolDefinitions {
             text += """
 
 
-            The user has a VPS. You can run commands on it directly with vps_run_command. For coding work, or \
+            The user has a VPS. You can work on it directly: vps_run_command for commands (background: true \
+            plus vps_job_output for long ones), and vps_read_file, vps_write_file, vps_edit_file for files. For coding work, or \
             long jobs that should continue after the app closes, use vps_start_task (Claude Code on the server) \
             with complete instructions, then check it with vps_task_status. Prefer mode "ask" unless the user \
             said otherwise.

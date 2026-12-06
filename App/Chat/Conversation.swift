@@ -246,7 +246,12 @@ enum ChatRow: Identifiable, Hashable {
         case "browser_scroll": return L.t("滚动 ", "Scroll ") + (input["direction"]?.stringValue ?? "")
         case "browser_back": return L.t("返回上一页", "Back")
         case "browser_screenshot": return L.t("截图", "Screenshot")
-        case "vps_run_command": return "$ " + (input["command"]?.stringValue ?? "")
+        case "vps_run_command":
+            return (input["background"] == .bool(true) ? L.t("后台 ", "Background ") : "") + "$ " + (input["command"]?.stringValue ?? "")
+        case "vps_job_output": return L.t("查看后台命令 ", "Check job ") + (input["job_id"]?.stringValue ?? "")
+        case "vps_read_file": return L.t("读取 ", "Read ") + (input["path"]?.stringValue ?? "")
+        case "vps_write_file": return L.t("写入 ", "Write ") + (input["path"]?.stringValue ?? "")
+        case "vps_edit_file": return L.t("修改 ", "Edit ") + (input["path"]?.stringValue ?? "")
         case "run_shortcut": return L.t("快捷指令：", "Shortcut: ") + (input["name"]?.stringValue ?? "")
         case "github_list_repos": return L.t("GitHub 仓库列表", "GitHub repositories")
         case "github_list_dir", "github_read_file":

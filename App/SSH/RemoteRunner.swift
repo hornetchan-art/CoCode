@@ -25,6 +25,115 @@ struct RemoteRunner {
                                      idempotent: false)
     }
 
+    // MARK: - Files and background jobs for the chat assistant (plain shell, no CoCode scripts needed)
+
+    /// A path for the remote shell: single-quoted, with a leading ~ turned into $HOME.
+    /// Relative paths are relative to the home folder, where SSH commands start.
+    static func shellPath(_ path: String) -> String {
+        let quote = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        if path == "~" { return "\"$HOME\"" }
+        if path.hasPrefix("~/") { return "\"$HOME\"/" + quote(String(path.dropFirst(2))) }
+        return quote(path)
+    }
+
+    struct RemoteFile {
+        var data: Data
+        /// Full size on the server; larger than data.count when the read was cut.
+        var size: Int
+    }
+
+    /// Reads up to maxBytes of a regular file.
+    func readFile(_ path: String, maxBytes: Int) async throws -> RemoteFile {
+        let script = """
+        f=\(Self.shellPath(path)); \
+        if [ ! -e "$f" ]; then echo "ERR:No such file: $f"; elif [ -d "$f" ]; then echo "ERR:$f is a folder"; \
+        elif [ ! -r "$f" ]; then echo "ERR:Not readable by this user: $f"; else \
+        echo "SIZE:$(wc -c < "$f" | tr -d ' ')"; head -c \(maxBytes) "$f" | base64 | tr -d '\\n'; echo; fi
+        """
+        let lines = try await session.run(script).stdout.components(separatedBy: "\n")
+        let first = lines.first ?? ""
+        if first.hasPrefix("ERR:") { throw SSHError.remote(String(first.dropFirst(4))) }
+        guard first.hasPrefix("SIZE:"), let size = Int(first.dropFirst(5)), lines.count > 1,
+              let data = Data(base64Encoded: lines[1]) else { throw SSHError.badReply(String(first.prefix(300))) }
+        return RemoteFile(data: data, size: size)
+    }
+
+    /// Creates or replaces a file (and its parent folders). Content goes in base64 chunks
+    /// that stay under Linux's 128 KB limit for one command argument, into a temporary file
+    /// first, so a dropped connection never leaves the target half written. An existing
+    /// file keeps its permissions.
+    func writeFile(_ path: String, data: Data) async throws {
+        let tmp = "\"$HOME\"/.cocode/tmp/write-" + UUID().uuidString.prefix(8).lowercased()
+        let encoded = data.base64EncodedString()
+        let chunkSize = 64_000 // A multiple of 4, so each chunk decodes on its own.
+        var chunks: [Substring] = []
+        var start = encoded.startIndex
+        while start < encoded.endIndex {
+            let end = encoded.index(start, offsetBy: chunkSize, limitedBy: encoded.endIndex) ?? encoded.endIndex
+            chunks.append(encoded[start..<end])
+            start = end
+        }
+        if chunks.isEmpty { chunks = [""] }
+        for (i, chunk) in chunks.enumerated() {
+            var script = i == 0 ? "mkdir -p ~/.cocode/tmp && : > \(tmp) && " : ""
+            script += "printf %s '\(chunk)' | base64 -d >> \(tmp)"
+            if i == chunks.count - 1 {
+                script += """
+                 && f=\(Self.shellPath(path)) && mkdir -p "$(dirname "$f")" \
+                && if cat \(tmp) > "$f"; then rm -f \(tmp); echo written; else rm -f \(tmp); fi
+                """
+            }
+            let output = try await session.run("{ " + script + "; } 2>&1", idempotent: false)
+            if i == chunks.count - 1, !output.stdout.contains("written") {
+                throw SSHError.remote(L.t("写入失败：", "Couldn't write the file: ") + (output.stdout + output.stderr).prefix(400))
+            } else if i < chunks.count - 1, output.exitCode != 0 {
+                _ = try? await session.run("rm -f \(tmp)")
+                throw SSHError.remote(L.t("上传失败：", "Upload failed: ") + (output.stdout + output.stderr).prefix(400))
+            }
+        }
+    }
+
+    /// Starts a command detached in its own process group, so it keeps running after the
+    /// app closes. Output goes to ~/.cocode/jobs/<id>.log.
+    func startJob(id: String, command: String) async throws -> Int {
+        let id = Self.id(id)
+        let script = Data(command.utf8).base64EncodedString()
+        let dir = "\"$HOME\"/.cocode/jobs"
+        let output = try await session.run("""
+            mkdir -p \(dir) && cd \(dir) && echo \(script) | base64 -d > \(id).sh || exit 1
+            setsid nohup sh -c 'cd; bash -l "$0" < /dev/null; echo $? > "$0.status"' "$PWD/\(id).sh" > \(id).log 2>&1 < /dev/null & \
+            echo $! > \(id).pid; echo "PID:$!"
+            """, idempotent: false)
+        guard let line = output.stdout.components(separatedBy: "\n").first(where: { $0.hasPrefix("PID:") }),
+              let pid = Int(line.dropFirst(4)) else {
+            throw SSHError.remote(L.t("后台命令没能启动：", "The background command didn't start: ") + (output.stdout + output.stderr).prefix(400))
+        }
+        return pid
+    }
+
+    struct JobState {
+        var running: Bool
+        var exitCode: Int?
+        var pid: Int?
+        var log: String
+    }
+
+    func jobState(id: String, tailBytes: Int) async throws -> JobState {
+        let id = Self.id(id)
+        let output = try await session.run("""
+            cd "$HOME"/.cocode/jobs 2>/dev/null && [ -f \(id).sh ] || { echo NONE; exit 0; }; \
+            p=$(cat \(id).pid 2>/dev/null); \
+            if [ ! -f \(id).sh.status ] && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo RUNNING; else echo STOPPED; fi; \
+            echo "PID:$p"; echo "STATUS:$(cat \(id).sh.status 2>/dev/null)"; tail -c \(tailBytes) \(id).log 2>/dev/null
+            """).stdout
+        var lines = output.components(separatedBy: "\n")
+        let state = lines.isEmpty ? "NONE" : lines.removeFirst()
+        if state == "NONE" { throw SSHError.remote("No background job \(id) on this server.") }
+        let pid = lines.isEmpty ? nil : Int(lines.removeFirst().dropFirst(4))
+        let status = lines.isEmpty ? nil : Int(lines.removeFirst().dropFirst(7).trimmingCharacters(in: .whitespaces))
+        return JobState(running: state == "RUNNING", exitCode: status, pid: pid, log: lines.joined(separator: "\n"))
+    }
+
     /// Logs in and runs `echo`; true if the server answered.
     func ping() async throws {
         let ping = try await session.run("echo cocode-ok")
