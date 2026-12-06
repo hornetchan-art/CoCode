@@ -5,15 +5,23 @@ Every task lives in ~/.cocode/tasks/<id>/:
   meta.json      what was asked, session id, status
   events.jsonl   Claude Code's stream-json output, appended across follow-ups
   approvals/     <req>.json written by cocode-approve, <req>.answer by the app
+  inbox/         messages for the running Claude Code (send), picked up by the supervisor
   files/         screenshots and other browser output
+
+Attachments are uploaded by the app to ~/.cocode/uploads/ first; messages
+name them by path. Images go to Claude Code as image blocks, other files as
+their path.
 
 Commands (arguments that carry user text are base64 JSON, so nothing typed
 in the app is ever interpreted by the shell):
   cocode-run version
-  cocode-run start <b64json>      {id, cwd, prompt, mode, browser, model?}
-  cocode-run follow <b64json>     {id, prompt, mode?, nonce?}
+  cocode-run start <b64json>      {id, cwd, prompt, mode, browser, model?, effort?, attachments?}
+  cocode-run follow <b64json>     {id, prompt, mode?, effort?, attachments?, nonce?}
+  cocode-run send <b64json>       to the running task: {id, nonce, kind: message|interrupt|mode,
+                                  text?, attachments?, mode?}; fails with "not running" once
+                                  the run is ending (then use follow)
   cocode-run poll <id> <offset>   new events since offset, status, approvals
-  cocode-run answer <id> <req> <b64json>   {allow: bool, message?}
+  cocode-run answer <id> <req> <b64json>   {allow: bool, message?, updatedInput?, mode?}
   cocode-run stop <id>
   cocode-run list
   cocode-run delete <id>
@@ -27,6 +35,7 @@ Python 3.8+ standard library only.
 """
 
 import base64
+import fcntl
 import json
 import os
 import shutil
@@ -36,10 +45,11 @@ import sys
 import time
 
 # Bump when the app depends on a change here; the app updates older copies.
-VERSION = 3
+VERSION = 4
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")
+UPLOADS = os.path.join(ROOT, "uploads")
 BIN = os.path.join(ROOT, "bin")
 ENV_FILE = os.path.join(ROOT, "env")
 BROWSER_PROFILE = os.path.join(ROOT, "browser-profile")
@@ -53,13 +63,19 @@ POLL_CHUNK = 512 * 1024
 MAX_LINE = 16 * 1024 * 1024
 LONG_STRING = 64 * 1024
 VIEWPORT = (1280, 800)
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+MAX_IMAGE = 5 * 1024 * 1024
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Progress counters that would only bloat the transcript.
+DROPPED_EVENTS = (b'"subtype":"thinking_tokens"', b'"subtype": "thinking_tokens"')
 
 MODES = {
-    # CoCode mode -> (claude --permission-mode, ask the phone for other tools)
-    "plan": ("plan", False),
-    "ask": ("default", True),
-    "edits": ("acceptEdits", True),
-    "auto": ("bypassPermissions", False),
+    # CoCode mode -> claude --permission-mode. Every mode routes questions to the phone
+    # (--permission-prompt-tool), which also turns on AskUserQuestion and ExitPlanMode.
+    "plan": "plan",
+    "ask": "default",
+    "edits": "acceptEdits",
+    "auto": "bypassPermissions",
 }
 
 
@@ -258,16 +274,31 @@ def mcp_config(directory, browser, headed=False):
     return path
 
 
-def launch(directory, meta, prompt):
+def clean_attachments(value):
+    """Uploaded files the app named; anything outside ~/.cocode/uploads is dropped."""
+    result = []
+    root = os.path.realpath(UPLOADS) + os.sep
+    for path in value if isinstance(value, list) else []:
+        if isinstance(path, str):
+            real = os.path.realpath(os.path.expanduser(path))
+            if real.startswith(root) and os.path.isfile(real):
+                result.append(real)
+    return result[:20]
+
+
+def launch(directory, meta, prompt, attachments=()):
     """Starts a detached supervisor that runs claude and records the outcome."""
     meta["status"] = "running"
     meta["runs"] = meta.get("runs", 0) + 1
     meta["updated"] = time.time()
     meta["lastPrompt"] = prompt
     meta.pop("exitCode", None)
+    meta.pop("closing", None)
+    meta.pop("interrupted", None)
     write_json(os.path.join(directory, "meta.json"), meta)
     with open(os.path.join(directory, "prompt.txt"), "w", encoding="utf-8") as f:
         f.write(prompt)
+    write_json(os.path.join(directory, "attachments.json"), list(attachments))
     log = open(os.path.join(directory, "supervisor.log"), "ab")
     process = subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "_supervise", meta["id"]],
@@ -298,17 +329,20 @@ def cmd_start(arg):
     if browser not in ("none", "vps", "mac"):
         fail("bad browser")
     prompt = (req.get("prompt") or "").strip()
-    if not prompt:
+    attachments = clean_attachments(req.get("attachments"))
+    if not prompt and not attachments:
         fail("empty prompt")
+    effort = req.get("effort") if req.get("effort") in EFFORTS else None
     os.makedirs(os.path.join(directory, "approvals"), exist_ok=True)
     os.makedirs(os.path.join(directory, "files"), exist_ok=True)
     open(os.path.join(directory, "events.jsonl"), "a").close()
     meta = {
         "id": req["id"], "cwd": cwd, "mode": mode, "browser": browser,
-        "model": req.get("model") or None, "title": prompt.splitlines()[0][:120],
+        "model": req.get("model") or None, "effort": effort,
+        "title": (prompt.splitlines() or [os.path.basename(attachments[0])])[0][:120],
         "created": time.time(), "sessionId": None, "costUsd": 0.0,
     }
-    launch(directory, meta, prompt)
+    launch(directory, meta, prompt, attachments)
     out({"ok": True, "status": "running"})
 
 
@@ -326,15 +360,75 @@ def cmd_follow(arg):
         fail("task is still running")
     meta["lastNonce"] = nonce
     prompt = (req.get("prompt") or "").strip()
-    if not prompt:
+    attachments = clean_attachments(req.get("attachments"))
+    if not prompt and not attachments:
         fail("empty prompt")
     if req.get("mode") in MODES:
         meta["mode"] = req["mode"]
-    launch(directory, meta, prompt)
+    if "effort" in req:
+        meta["effort"] = req["effort"] if req["effort"] in EFFORTS else None
+    launch(directory, meta, prompt, attachments)
     out({"ok": True, "status": "running"})
 
 
+def user_content(text, attachments):
+    """A user message's content: images as image blocks, other files by path."""
+    blocks = []
+    notes = []
+    for path in attachments:
+        kind = IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if kind and size <= MAX_IMAGE:
+            with open(path, "rb") as f:
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": kind,
+                                                           "data": base64.b64encode(f.read()).decode()}})
+            notes.append("(The image above is also saved at %s.)" % path)
+        else:
+            notes.append("The user attached a file: %s" % path)
+    text = "\n\n".join([t for t in [text] + notes if t])
+    if not blocks:
+        return text
+    return blocks + [{"type": "text", "text": text}]
+
+
+class Inbox:
+    """Messages the app sends to a running task (cocode-run send). The lock file keeps
+    `send` from adding a message just as the supervisor decides the run is over."""
+
+    def __init__(self, directory):
+        self.folder = os.path.join(directory, "inbox")
+        self.done = os.path.join(self.folder, "done")
+        os.makedirs(self.done, exist_ok=True)
+        self.lock_path = os.path.join(directory, "inbox.lock")
+
+    def lock(self):
+        f = open(self.lock_path, "a")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return f
+
+    def pending(self):
+        try:
+            names = sorted(n for n in os.listdir(self.folder) if n.endswith(".json"))
+        except OSError:
+            return []
+        return names
+
+    def take(self, name):
+        path = os.path.join(self.folder, name)
+        message = read_json(path)
+        try:
+            os.replace(path, os.path.join(self.done, name))
+        except OSError:
+            pass
+        return message
+
+
 def cmd_supervise(task_id):
+    import threading
+
     directory = task_dir(task_id)
     meta_path = os.path.join(directory, "meta.json")
     meta = read_json(meta_path)
@@ -342,14 +436,20 @@ def cmd_supervise(task_id):
     claude = which("claude", env)
     events_path = os.path.join(directory, "events.jsonl")
     events = open(events_path, "ab", buffering=0)
+    events_lock = threading.Lock()
 
-    def note(kind, text):
-        line = {"type": "cocode", "subtype": kind, "text": text, "time": time.time()}
-        events.write((json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8"))
+    def append(raw):
+        with events_lock:
+            events.write(raw if raw.endswith(b"\n") else raw + b"\n")
+
+    def note(kind, text, **extra):
+        line = dict({"type": "cocode", "subtype": kind, "text": text, "time": time.time()}, **extra)
+        append(json.dumps(line, ensure_ascii=False).encode("utf-8"))
 
     with open(os.path.join(directory, "prompt.txt"), encoding="utf-8") as f:
         prompt = f.read()
-    note("prompt", prompt)
+    attachments = read_json(os.path.join(directory, "attachments.json"), []) or []
+    note("prompt", prompt, attachments=[os.path.basename(p) for p in attachments])
 
     if not claude:
         note("error", "claude not found; run the CoCode installer on this server")
@@ -367,15 +467,16 @@ def cmd_supervise(task_id):
             else:
                 note("info", "Xvfb isn't installed, so the VPS browser runs headless.")
 
-    permission_mode, ask_phone = MODES[meta["mode"]]
-    # The prompt goes in on stdin: as an argument, any user on the server could read it with `ps`.
-    cmd = [claude, "-p", "--output-format", "stream-json", "--verbose",
-           "--permission-mode", permission_mode,
-           "--mcp-config", mcp_config(directory, meta["browser"], headed=display is not None)]
-    if ask_phone:
-        cmd += ["--permission-prompt-tool", "mcp__cocode__approve"]
+    # Messages go in on stdin as stream-json, so the app can add messages, interrupt and
+    # change the mode while it runs. (On stdin, the prompt also stays out of `ps`.)
+    cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+           "--permission-mode", MODES.get(meta["mode"], "default"),
+           "--mcp-config", mcp_config(directory, meta["browser"], headed=display is not None),
+           "--permission-prompt-tool", "mcp__cocode__approve"]
     if meta.get("model"):
         cmd += ["--model", meta["model"]]
+    if meta.get("effort") in EFFORTS:
+        cmd += ["--effort", meta["effort"]]
     if meta.get("sessionId"):
         cmd += ["--resume", meta["sessionId"]]
     if meta["browser"] != "none":
@@ -391,16 +492,81 @@ def cmd_supervise(task_id):
     meta["claudePid"] = process.pid
     write_json(meta_path, meta)
 
-    import threading
+    inbox = Inbox(directory)
+    state = {"open": True, "interrupted": False}
+    stdin_lock = threading.Lock()
 
-    def write_prompt():
+    def write(obj):
+        with stdin_lock:
+            if not state["open"]:
+                return False
+            try:
+                process.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+                process.stdin.flush()
+                return True
+            except OSError:
+                state["open"] = False
+                return False
+
+    def close_stdin():
+        with stdin_lock:
+            if state["open"]:
+                state["open"] = False
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+
+    def send_user(text, files):
+        write({"type": "user", "message": {"role": "user", "content": user_content(text, files)}})
+
+    def control(request):
+        write({"type": "control_request", "request_id": "cocode-" + os.urandom(6).hex(), "request": request})
+
+    def handle(message):
+        kind = message.get("kind")
+        if kind == "message":
+            files = clean_attachments(message.get("attachments"))
+            text = (message.get("text") or "").strip()
+            if text or files:
+                note("prompt", text, attachments=[os.path.basename(p) for p in files], queued=True)
+                send_user(text, files)
+        elif kind == "interrupt":
+            state["interrupted"] = True
+            note("info", "Interrupted from the phone.")
+            control({"subtype": "interrupt"})
+        elif kind == "mode" and message.get("mode") in MODES:
+            control({"subtype": "set_permission_mode", "mode": MODES[message["mode"]]})
+            m = read_json(meta_path, meta)
+            m["mode"] = message["mode"]
+            write_json(meta_path, m)
+
+    def check_inbox(may_close):
+        """Hands queued messages to claude. With may_close (a turn just ended) and nothing
+        new in the inbox, closes stdin: claude still answers what it already got, then
+        exits. `send` sees `closing` and refuses, so the app follows up instead.
+        (Messages sent mid-turn may be merged into that turn, so results can't be counted.)"""
+        lock = inbox.lock()
         try:
-            process.stdin.write(prompt.encode("utf-8"))
-            process.stdin.close()
-        except OSError:
-            pass  # claude exited early; its stderr says why.
+            for name in inbox.pending():
+                message = inbox.take(name)
+                if isinstance(message, dict):
+                    handle(message)
+            if may_close and state["open"]:
+                m = read_json(meta_path, meta)
+                m["closing"] = True
+                write_json(meta_path, m)
+                close_stdin()
+        finally:
+            lock.close()
 
-    threading.Thread(target=write_prompt, daemon=True).start()
+    def watch_inbox():
+        while state["open"] and process.poll() is None:
+            check_inbox(False)
+            time.sleep(0.3)
+
+    send_user(prompt, attachments)
+    threading.Thread(target=watch_inbox, daemon=True).start()
 
     stderr_lines = []
 
@@ -414,7 +580,9 @@ def cmd_supervise(task_id):
     session_id = meta.get("sessionId")
     cost = meta.get("costUsd") or 0.0
     for raw in process.stdout:
-        events.write(raw if raw.endswith(b"\n") else raw + b"\n")
+        if any(marker in raw for marker in DROPPED_EVENTS):
+            continue
+        append(raw)
         try:
             message = json.loads(raw)
         except ValueError:
@@ -422,8 +590,11 @@ def cmd_supervise(task_id):
         if isinstance(message, dict):
             if message.get("session_id"):
                 session_id = message["session_id"]
-            if message.get("type") == "result" and isinstance(message.get("total_cost_usd"), (int, float)):
-                cost += message["total_cost_usd"]
+            if message.get("type") == "result":
+                if isinstance(message.get("total_cost_usd"), (int, float)):
+                    cost += message["total_cost_usd"]
+                check_inbox(True)
+    close_stdin()
     code = process.wait()
     if display and display[0]:
         display[0].terminate()
@@ -431,15 +602,59 @@ def cmd_supervise(task_id):
             display[0].wait(timeout=5)
         except subprocess.TimeoutExpired:
             display[0].kill()
-    if code != 0 and stderr_lines:
+    if code != 0 and stderr_lines and not state["interrupted"]:
         note("error", "".join(stderr_lines).strip()[-4000:])
+    expire_approvals(directory)
 
     meta = read_json(meta_path, meta)
     meta["sessionId"] = session_id
     meta["costUsd"] = cost
     write_json(meta_path, meta)
     stopped = meta.get("status") == "stopped"
-    finish(meta_path, "stopped" if stopped else ("done" if code == 0 else "failed"), code)
+    # An interrupt ends the turn with an error result; the task itself is fine.
+    ok = code == 0 or state["interrupted"]
+    finish(meta_path, "stopped" if stopped else ("done" if ok else "failed"), code)
+
+
+def expire_approvals(directory):
+    """Questions left open when claude exits can't be answered any more."""
+    for request in pending_approvals(directory):
+        path = os.path.join(directory, "approvals", request["id"] + ".answer")
+        try:
+            write_json(path, {"allow": False, "message": "The run ended.", "cancelled": True})
+        except OSError:
+            pass
+
+
+def cmd_send(arg):
+    req = decode_arg(arg)
+    directory = task_dir(req.get("id"))
+    meta_path = os.path.join(directory, "meta.json")
+    if read_json(meta_path) is None:
+        fail("no such task")
+    nonce = safe_id(req.get("nonce") or os.urandom(8).hex())
+    kind = req.get("kind")
+    if kind not in ("message", "interrupt", "mode"):
+        fail("bad kind")
+    if kind == "mode" and req.get("mode") not in MODES:
+        fail("bad mode")
+    inbox = Inbox(directory)
+    name = "%d-%s.json" % (int(time.time() * 1000), nonce)
+    lock = inbox.lock()
+    try:
+        # A retried request (the connection dropped after the first one ran).
+        if any(n.endswith("-%s.json" % nonce) for n in os.listdir(inbox.folder) + os.listdir(inbox.done)):
+            out({"ok": True})
+            return
+        meta = read_json(meta_path, {})
+        if current_status(meta) not in ("running", "waiting") or meta.get("closing"):
+            fail("not running")
+        message = {"kind": kind, "text": req.get("text") or "", "mode": req.get("mode"),
+                   "attachments": clean_attachments(req.get("attachments"))}
+        write_json(os.path.join(inbox.folder, name), message)
+    finally:
+        lock.close()
+    out({"ok": True})
 
 
 def finish(meta_path, status, code):
@@ -481,7 +696,9 @@ def summary(meta, directory):
         "id": meta["id"], "title": meta.get("title"), "cwd": meta.get("cwd"), "mode": meta.get("mode"),
         "browser": meta.get("browser"), "status": status, "created": meta.get("created"),
         "updated": meta.get("updated"), "sessionId": meta.get("sessionId"), "costUsd": meta.get("costUsd"),
-        "exitCode": meta.get("exitCode"), "approvals": approvals,
+        "exitCode": meta.get("exitCode"), "approvals": approvals, "effort": meta.get("effort"),
+        # Whether `send` can still reach the running claude.
+        "accepting": status in ("running", "waiting") and not meta.get("closing"),
     }
 
 
@@ -580,7 +797,20 @@ def cmd_answer(task_id, req_id, arg):
     path = os.path.join(directory, "approvals", req_id + ".answer")
     if not os.path.exists(os.path.join(directory, "approvals", req_id + ".json")):
         fail("no such request")
-    write_json(path, {"allow": bool(answer.get("allow")), "message": answer.get("message") or ""})
+    reply = {"allow": bool(answer.get("allow")), "message": answer.get("message") or ""}
+    if isinstance(answer.get("updatedInput"), dict):
+        reply["updatedInput"] = answer["updatedInput"]
+    if answer.get("mode") in MODES:
+        reply["mode"] = MODES[answer["mode"]]
+    write_json(path, reply)
+    request = read_json(os.path.join(directory, "approvals", req_id + ".json"), {})
+    if request.get("tool") == "ExitPlanMode" and reply["allow"]:
+        # Claude Code leaves plan mode (to "ask", or the mode picked); follow-ups do too.
+        meta_path = os.path.join(directory, "meta.json")
+        meta = read_json(meta_path)
+        if meta:
+            meta["mode"] = answer["mode"] if answer.get("mode") in MODES else "ask"
+            write_json(meta_path, meta)
     out({"ok": True})
 
 
@@ -700,13 +930,13 @@ def main():
     os.makedirs(TASKS, exist_ok=True)
     os.chmod(ROOT, 0o700)
     commands = {
-        ("version", 0): cmd_version, ("start", 1): cmd_start, ("follow", 1): cmd_follow,
+        ("version", 0): cmd_version, ("start", 1): cmd_start, ("follow", 1): cmd_follow, ("send", 1): cmd_send,
         ("_supervise", 1): cmd_supervise, ("poll", 2): cmd_poll, ("answer", 3): cmd_answer,
         ("stop", 1): cmd_stop, ("list", 0): cmd_list, ("delete", 1): cmd_delete,
         ("ls", 1): cmd_ls, ("file", 2): cmd_file, ("setenv", 0): cmd_setenv, ("setenv", 1): cmd_setenv,
     }
     if not args or (args[0], len(args) - 1) not in commands:
-        fail("usage: cocode-run version|start|follow|poll|answer|stop|list|delete|ls|file", 2)
+        fail("usage: cocode-run version|start|follow|send|poll|answer|stop|list|delete|ls|file", 2)
     commands[(args[0], len(args) - 1)](*args[1:])
 
 

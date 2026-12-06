@@ -271,7 +271,8 @@ struct ChatTools {
                 let detail = "\(folder) · \(mode.title) · \(browserChoice.title)\n\n\(prompt)"
                 guard await ask(ApprovalPrompt(title: L.t("在 VPS 上开始任务", "Start a VPS task"), detail: detail,
                                                warning: mode == .auto ? mode.hint : nil)) else { return declined() }
-                let id = try await tasks.start(folder: folder, prompt: prompt, mode: mode, browser: browserChoice)
+                let effort = TaskEffort(rawValue: input["effort"]?.stringValue ?? "") ?? .standard
+                let id = try await tasks.start(folder: folder, prompt: prompt, mode: mode, browser: browserChoice, effort: effort)
                 return (.string("Started task \(id). It runs on the VPS; check it with vps_task_status."), false)
 
             case "vps_task_status":

@@ -9,6 +9,7 @@ final class TaskWatcher: ObservableObject {
     @Published private(set) var summary: TaskSummary?
     @Published private(set) var approvals: [ApprovalRequest] = []
     @Published var error: String?
+    @Published private(set) var sending = false
 
     private let center: TaskCenter
     private var offset = 0
@@ -59,23 +60,57 @@ final class TaskWatcher: ObservableObject {
         }
     }
 
-    func answer(_ request: ApprovalRequest, allow: Bool, message: String? = nil) async {
+    func answer(_ request: ApprovalRequest, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,
+                mode: TaskMode? = nil) async {
         approvals.removeAll { $0.id == request.id }
         do {
-            try await center.answer(id: id, request: request.id, allow: allow, message: message)
+            try await center.answer(id: id, request: request.id, allow: allow, message: message,
+                                    updatedInput: updatedInput, mode: mode)
         } catch {
             self.error = error.localizedDescription
         }
         await pollOnce()
     }
 
-    func follow(_ prompt: String, mode: TaskMode) async {
+    /// While Claude Code runs, the message goes straight to it (it reads it at its next
+    /// step); otherwise, or if the run is just ending, it continues the session as a new run.
+    /// Mode and effort apply to a new run; a mode change also reaches a running one.
+    func submit(_ text: String, attachments: [TaskAttachment], mode: TaskMode, effort: TaskEffort) async {
+        sending = true
+        defer { sending = false }
         do {
-            try await center.follow(id: id, prompt: prompt, mode: mode)
+            if summary?.accepting == true {
+                do {
+                    if let current = summary?.mode.flatMap(TaskMode.init(rawValue:)), current != mode {
+                        try await center.setMode(id: id, mode: mode)
+                    }
+                    try await center.send(id: id, text: text, attachments: attachments)
+                    await pollOnce()
+                    return
+                } catch SSHError.notRunning {
+                    // The run finished meanwhile; wait for it to wrap up, then follow up.
+                    for _ in 0 ..< 20 where summary?.isActive == true {
+                        await pollOnce()
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                    }
+                }
+            }
+            try await center.follow(id: id, prompt: text, mode: mode, effort: effort, attachments: attachments)
             await pollOnce()
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    func interrupt() async {
+        do {
+            try await center.interrupt(id: id)
+        } catch SSHError.notRunning {
+            // Already finishing.
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await pollOnce()
     }
 
     func stopTask() async {

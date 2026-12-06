@@ -3,9 +3,11 @@
 
 Claude Code calls the `approve` tool (via --permission-prompt-tool) with
 {tool_name, input}. This writes approvals/<req>.json in the task folder and
-waits until the app writes approvals/<req>.answer, then replies in the
-format Claude Code expects: {"behavior": "allow", "updatedInput": ...} or
-{"behavior": "deny", "message": ...}.
+waits until the app writes approvals/<req>.answer ({allow, message?,
+updatedInput?}), then replies in the format Claude Code expects:
+{"behavior": "allow", "updatedInput": ...} or {"behavior": "deny", "message": ...}.
+The same tool carries AskUserQuestion (answers go in updatedInput) and
+ExitPlanMode (allow = the user approved the plan).
 
 Usage (started by cocode-run through --mcp-config):  cocode-approve <task dir>
 Python 3.8+ standard library only. Speaks MCP over stdio (JSON-RPC, one
@@ -15,10 +17,16 @@ message per line).
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 
+_send_lock = threading.Lock()
+# JSON-RPC id of a running tools/call -> approval request id, so a cancel can answer it.
+_running = {}
+
 TIMEOUT = 30 * 60  # Deny after 30 minutes without an answer.
+MODES = ("default", "acceptEdits", "bypassPermissions", "plan")
 
 TOOL = {
     "name": "approve",
@@ -36,12 +44,22 @@ TOOL = {
 
 
 def send(message):
-    sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    with _send_lock:
+        sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
-def ask(folder, args):
+def write_answer(path, answer):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(answer, f)
+    os.replace(tmp, path)
+
+
+def ask(folder, args, msg_id=None):
     req_id = uuid.uuid4().hex[:16]
+    if msg_id is not None:
+        _running[msg_id] = req_id
     request = {
         "id": req_id,
         "tool": args.get("tool_name", ""),
@@ -65,13 +83,26 @@ def ask(folder, args):
             time.sleep(0.5)
     else:
         answer = {"allow": False, "message": "No answer from the phone within 30 minutes."}
-        with open(answer_path, "w", encoding="utf-8") as f:
-            json.dump(answer, f)
+        write_answer(answer_path, answer)
+    _running.pop(msg_id, None)
 
     if answer.get("allow"):
-        return {"behavior": "allow", "updatedInput": request["input"]}
+        # Questions (AskUserQuestion) come back with the user's answers added to the input.
+        updated = answer.get("updatedInput")
+        decision = {"behavior": "allow", "updatedInput": updated if isinstance(updated, dict) else request["input"]}
+        if answer.get("mode") in MODES:
+            # Approving a plan can also pick how freely Claude Code works from then on.
+            decision["updatedPermissions"] = [{"type": "setMode", "mode": answer["mode"], "destination": "session"}]
+        return decision
     message = answer.get("message") or "The user declined this action."
     return {"behavior": "deny", "message": message}
+
+
+def reply(folder, msg_id, args):
+    decision = ask(folder, args, msg_id)
+    send({"jsonrpc": "2.0", "id": msg_id, "result": {
+        "content": [{"type": "text", "text": json.dumps(decision, ensure_ascii=False)}],
+    }})
 
 
 def main():
@@ -91,8 +122,16 @@ def main():
             continue
         method = message.get("method")
         msg_id = message.get("id")
+        if method == "notifications/cancelled":
+            # Claude Code was interrupted while asking: take the question off the phone.
+            req_id = _running.get((message.get("params") or {}).get("requestId"))
+            if req_id:
+                path = os.path.join(folder, req_id + ".answer")
+                if not os.path.exists(path):
+                    write_answer(path, {"allow": False, "message": "Cancelled.", "cancelled": True})
+            continue
         if msg_id is None:
-            continue  # Notifications (initialized, cancelled) need no reply.
+            continue  # Other notifications (initialized) need no reply.
         if method == "initialize":
             version = (message.get("params") or {}).get("protocolVersion") or "2025-06-18"
             send({"jsonrpc": "2.0", "id": msg_id, "result": {
@@ -108,10 +147,9 @@ def main():
                 send({"jsonrpc": "2.0", "id": msg_id,
                       "error": {"code": -32602, "message": "unknown tool"}})
                 continue
-            decision = ask(folder, params.get("arguments") or {})
-            send({"jsonrpc": "2.0", "id": msg_id, "result": {
-                "content": [{"type": "text", "text": json.dumps(decision, ensure_ascii=False)}],
-            }})
+            # One thread per question: Claude Code may ask again (after an interrupt,
+            # or from parallel subagents) while an earlier question is still open.
+            threading.Thread(target=reply, args=(folder, msg_id, params.get("arguments") or {}), daemon=True).start()
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
         else:

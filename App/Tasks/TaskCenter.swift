@@ -182,10 +182,13 @@ final class TaskCenter: ObservableObject {
     }
 
     @discardableResult
-    func start(folder: String, prompt: String, mode: TaskMode, browser: TaskBrowser, model: String? = nil) async throws -> String {
+    func start(folder: String, prompt: String, mode: TaskMode, browser: TaskBrowser, model: String? = nil,
+               effort: TaskEffort = .standard, attachments: [TaskAttachment] = []) async throws -> String {
         let (server, runner) = try currentRunner()
         let id = Self.newID()
-        try await runner.start(id: id, cwd: folder, prompt: prompt, mode: mode, browser: browser, model: model)
+        let paths = try await upload(attachments, with: runner)
+        try await runner.start(id: id, cwd: folder, prompt: prompt, mode: mode, browser: browser, model: model,
+                               effort: effort.value, attachments: paths)
         if let index = servers.firstIndex(where: { $0.id == server.id }) {
             servers[index].remember(folder: folder)
             persist()
@@ -194,16 +197,45 @@ final class TaskCenter: ObservableObject {
         return id
     }
 
-    func follow(id: String, prompt: String, mode: TaskMode) async throws {
-        try await currentRunner().1.follow(id: id, prompt: prompt, mode: mode)
+    func follow(id: String, prompt: String, mode: TaskMode, effort: TaskEffort = .standard,
+                attachments: [TaskAttachment] = []) async throws {
+        let runner = try currentRunner().1
+        let paths = try await upload(attachments, with: runner)
+        try await runner.follow(id: id, prompt: prompt, mode: mode, effort: effort.value, attachments: paths)
+    }
+
+    /// A message for the running Claude Code. Throws SSHError.notRunning once the run is ending.
+    func send(id: String, text: String, attachments: [TaskAttachment] = []) async throws {
+        let runner = try currentRunner().1
+        let paths = try await upload(attachments, with: runner)
+        try await runner.send(id: id, kind: .message, text: text, attachments: paths)
+    }
+
+    /// Stops the current step but keeps the session, like Esc in Claude Code.
+    func interrupt(id: String) async throws {
+        try await currentRunner().1.send(id: id, kind: .interrupt)
+    }
+
+    func setMode(id: String, mode: TaskMode) async throws {
+        try await currentRunner().1.send(id: id, kind: .mode, mode: mode)
+    }
+
+    private func upload(_ attachments: [TaskAttachment], with runner: RemoteRunner) async throws -> [String] {
+        var paths: [String] = []
+        for attachment in attachments {
+            paths.append(try await runner.upload(name: attachment.name, data: attachment.data))
+        }
+        return paths
     }
 
     func poll(id: String, offset: Int) async throws -> PollResult {
         try await currentRunner().1.poll(id: id, offset: offset)
     }
 
-    func answer(id: String, request: String, allow: Bool, message: String? = nil) async throws {
-        try await currentRunner().1.answer(id: id, request: request, allow: allow, message: message)
+    func answer(id: String, request: String, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,
+                mode: TaskMode? = nil) async throws {
+        try await currentRunner().1.answer(id: id, request: request, allow: allow, message: message,
+                                           updatedInput: updatedInput, mode: mode)
     }
 
     func stop(id: String) async throws {

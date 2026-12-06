@@ -4,7 +4,7 @@ An iPhone app for chatting with Claude and getting work done, in the look of [VI
 
 - **Chat** like OpenCat: the Anthropic Messages API with your own key, streaming, Markdown and code blocks, images, model picker.
 - **In-app browser** that the chat can drive: open pages, read them, click, type, scroll, take screenshots. You watch it happen and approve risky steps.
-- **Claude Code on your VPS over SSH**: start a task in a folder on the server, watch it live, approve its tool calls from the phone, follow up in the same session. It keeps running when you close the app.
+- **Claude Code on your VPS over SSH**: start a task in a folder on the server, watch it live, approve its tool calls from the phone, follow up in the same session. It keeps running when you close the app. While it works you can add messages, interrupt it, or change its permission level; you answer its questions and approve its plans on the phone, attach photos and files, use slash commands and skills, pick the effort level, and follow its todo list.
 - **Browsers for VPS tasks**: a Chrome on the VPS (Playwright MCP, headed in a virtual display), or Chrome on your own Mac through an SSH tunnel.
 
 Simplified Chinese UI for `zh-*` system languages, English otherwise.
@@ -25,7 +25,7 @@ iPhone (CoCode)
 
 The app runs `cocode-run` over SSH. Each task gets a folder in `~/.cocode/tasks/<id>/` with Claude Code's output (`events.jsonl`), so the app can disconnect and catch up later. Everything you type travels as base64 JSON, so the remote shell never interprets it.
 
-When a task asks first, Claude Code calls the `cocode-approve` MCP tool. It writes the request to the task folder and waits until the phone writes an answer.
+When a task asks first, Claude Code calls the `cocode-approve` MCP tool. It writes the request to the task folder and waits until the phone writes an answer. The same tool carries Claude Code's questions (AskUserQuestion) and plan approvals (ExitPlanMode). Messages go to Claude Code on stdin as stream-json, so `cocode-run send` can add a message, interrupt, or change the mode while a run is going.
 
 ## Set up the VPS
 

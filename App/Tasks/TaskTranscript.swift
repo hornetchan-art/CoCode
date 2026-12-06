@@ -13,8 +13,16 @@ struct TaskTranscript {
         var images: [String] = []
     }
 
+    /// One entry of Claude Code's todo list (TodoWrite).
+    struct Todo: Hashable {
+        var content: String
+        var status: String
+        var activeForm: String?
+    }
+
     enum Row: Hashable {
-        case prompt(String)
+        /// queued: sent while Claude Code was working.
+        case prompt(String, attachments: [String], queued: Bool)
         case text(String)
         case thinking(String)
         case tool(ToolCall)
@@ -27,6 +35,10 @@ struct TaskTranscript {
     private var toolIndex: [String: Int] = [:]
     /// The newest screenshot, for the task header.
     private(set) var latestImage: String?
+    /// Slash commands and skills the server's Claude Code offers (from its init event).
+    private(set) var slashCommands: [String] = []
+    /// The latest todo list Claude Code wrote.
+    private(set) var todos: [Todo] = []
 
     mutating func ingest(_ text: String) {
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -40,12 +52,16 @@ struct TaskTranscript {
         case "cocode":
             let text = event["text"]?.stringValue ?? ""
             switch event["subtype"]?.stringValue {
-            case "prompt": rows.append(.prompt(text))
+            case "prompt":
+                let files = (event["attachments"]?.arrayValue ?? []).compactMap(\.stringValue)
+                rows.append(.prompt(text, attachments: files, queued: event["queued"] == .bool(true)))
             case "error": rows.append(.error(text))
             default: rows.append(.info(text))
             }
         case "system":
             if event["subtype"]?.stringValue == "init" {
+                let commands = (event["slash_commands"]?.arrayValue ?? []).compactMap(\.stringValue).filter { !$0.hasPrefix("_") }
+                if !commands.isEmpty { slashCommands = commands }
                 let model = event["model"]?.stringValue ?? ""
                 let mcp = (event["mcp_servers"]?.arrayValue ?? []).compactMap { server -> String? in
                     guard let name = server["name"]?.stringValue, let status = server["status"]?.stringValue,
@@ -68,6 +84,13 @@ struct TaskTranscript {
                 case "tool_use":
                     let id = block["id"]?.stringValue ?? UUID().uuidString
                     let call = ToolCall(id: id, name: block["name"]?.stringValue ?? "?", input: block["input"] ?? .null)
+                    if call.name == "TodoWrite", let items = call.input["todos"]?.arrayValue {
+                        todos = items.compactMap { item in
+                            guard let content = item["content"]?.stringValue else { return nil }
+                            return Todo(content: content, status: item["status"]?.stringValue ?? "pending",
+                                        activeForm: item["activeForm"]?.stringValue)
+                        }
+                    }
                     toolIndex[id] = rows.count
                     rows.append(.tool(call))
                 default:
@@ -127,7 +150,13 @@ struct TaskTranscript {
         case "Glob", "Grep": return "\(name) " + (s("pattern") ?? "")
         case "WebFetch": return "WebFetch " + (s("url") ?? "")
         case "WebSearch": return "WebSearch " + (s("query") ?? "")
-        case "TodoWrite": return L.t("更新待办清单", "Update todo list")
+        case "TodoWrite":
+            let items = input["todos"]?.arrayValue ?? []
+            let done = items.filter { $0["status"]?.stringValue == "completed" }.count
+            return L.t("待办清单 \(done)/\(items.count)", "Todo list \(done)/\(items.count)")
+        case "AskUserQuestion":
+            return L.t("提问：", "Question: ") + ((input["questions"]?.arrayValue ?? []).compactMap { $0["question"]?.stringValue }.joined(separator: " / "))
+        case "ExitPlanMode": return L.t("提交计划", "Plan ready for approval")
         case "Task", "Agent": return "\(name) " + (s("description") ?? "")
         case "mcp__playwright__browser_navigate": return "\(short) " + (s("url") ?? "")
         case "mcp__playwright__browser_click", "mcp__playwright__browser_hover":

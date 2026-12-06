@@ -1,17 +1,25 @@
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// One task: Claude Code's live transcript, approvals, follow-ups.
+/// One task: Claude Code's live transcript, approvals, questions, and messages to it.
 struct TaskDetailView: View {
     @StateObject private var watcher: TaskWatcher
     @EnvironmentObject private var tasks: TaskCenter
-    @State private var followUp = ""
-    @State private var followMode: TaskMode = .ask
+    @State private var draft = ""
+    @State private var mode: TaskMode = .ask
+    @State private var effort: TaskEffort = .standard
+    @State private var attachments: [TaskAttachment] = []
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var importingFile = false
     @State private var confirmDelete = false
     @Environment(\.dismiss) private var dismiss
 
     init(id: String, center: TaskCenter) {
         _watcher = StateObject(wrappedValue: TaskWatcher(id: id, center: center))
     }
+
+    private var active: Bool { watcher.summary?.isActive == true }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,7 +30,7 @@ struct TaskDetailView: View {
                         ForEach(Array(watcher.transcript.rows.enumerated()), id: \.offset) { _, row in
                             rowView(row)
                         }
-                        if watcher.summary?.isActive == true && watcher.approvals.isEmpty {
+                        if active && watcher.approvals.isEmpty {
                             HStack(spacing: 8) {
                                 StatusDot(busy: true)
                                 Text(L.t("Claude Code 正在干活", "Claude Code is working")).font(Theme.text(13)).foregroundStyle(Theme.haze)
@@ -38,14 +46,14 @@ struct TaskDetailView: View {
                 }
                 .onChange(of: watcher.transcript.rows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             }
-            ForEach(watcher.approvals) { request in
-                RemoteApprovalCard(request: request) { allow, message in
-                    Task { await watcher.answer(request, allow: allow, message: message) }
-                }
-                .padding(.horizontal, 14).padding(.bottom, 8)
+            if !watcher.transcript.todos.isEmpty {
+                TodoStrip(todos: watcher.transcript.todos).padding(.horizontal, 14).padding(.bottom, 6)
             }
-            if watcher.summary.map({ !$0.isActive }) == true {
-                followBar
+            ForEach(watcher.approvals) { request in
+                approvalCard(request).padding(.horizontal, 14).padding(.bottom, 8)
+            }
+            if watcher.summary != nil {
+                composer
             }
         }
         .pageStyle()
@@ -54,9 +62,12 @@ struct TaskDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    if watcher.summary?.isActive == true {
+                    if active {
+                        Button { Task { await watcher.interrupt() } } label: {
+                            Label(L.t("打断这一步（保留会话）", "Interrupt (keeps the session)"), systemImage: "pause.circle")
+                        }
                         Button(role: .destructive) { Task { await watcher.stopTask() } } label: {
-                            Label(L.t("停止", "Stop"), systemImage: "stop.circle")
+                            Label(L.t("强行停止", "Force stop"), systemImage: "stop.circle")
                         }
                     } else {
                         Button(role: .destructive) { confirmDelete = true } label: {
@@ -71,11 +82,33 @@ struct TaskDetailView: View {
                 Task { try? await tasks.delete(id: watcher.id); dismiss() }
             }
         }
-        .onAppear {
-            watcher.start()
-            if let mode = watcher.summary?.mode.flatMap(TaskMode.init(rawValue:)) { followMode = mode }
-        }
+        .onAppear { watcher.start() }
         .onDisappear { watcher.stop() }
+        // The mode changes on the server when a plan is approved; effort is the task's own.
+        .onChange(of: watcher.summary?.mode) { _, value in
+            if let m = value.flatMap(TaskMode.init(rawValue:)) { mode = m }
+        }
+        .onChange(of: watcher.summary?.id) { _, _ in
+            effort = TaskEffort(rawValue: watcher.summary?.effort ?? "") ?? .standard
+        }
+        .onChange(of: pickerItems) { _, items in
+            Task {
+                for item in items {
+                    if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data),
+                       let attachment = TaskAttachment(image: image) {
+                        attachments.append(attachment)
+                    }
+                }
+                pickerItems = []
+            }
+        }
+        .fileImporter(isPresented: $importingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            do {
+                for url in try result.get() { attachments.append(try TaskAttachment(fileURL: url)) }
+            } catch {
+                watcher.error = error.localizedDescription
+            }
+        }
     }
 
     @ViewBuilder
@@ -99,13 +132,21 @@ struct TaskDetailView: View {
     @ViewBuilder
     private func rowView(_ row: TaskTranscript.Row) -> some View {
         switch row {
-        case let .prompt(text):
-            HStack {
-                Spacer(minLength: 40)
-                Text(text).font(Theme.text(15)).foregroundStyle(Theme.page)
+        case let .prompt(text, files, queued):
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack {
+                    Spacer(minLength: 40)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !text.isEmpty { Text(text).font(Theme.text(15)) }
+                        ForEach(files, id: \.self) { Label($0, systemImage: "paperclip").font(Theme.text(12.5)) }
+                    }
+                    .foregroundStyle(Theme.page)
                     .padding(.horizontal, 13).padding(.vertical, 9)
                     .background(RoundedRectangle(cornerRadius: 14).fill(Theme.ink))
+                }
+                if queued { Text(L.t("运行中发送", "Sent while it worked")).font(Theme.text(11)).foregroundStyle(Theme.haze) }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         case let .text(text):
             MarkdownText(text: text)
         case let .thinking(text):
@@ -115,12 +156,12 @@ struct TaskDetailView: View {
             .font(Theme.text(13)).tint(Theme.haze)
         case let .tool(call):
             ToolRow(name: call.name, summary: TaskTranscript.summary(name: call.name, input: call.input),
-                    result: call.result ?? (watcher.summary?.isActive == true ? nil : ""), isError: call.isError, image: call.images.last)
+                    result: call.result ?? (active ? nil : ""), isError: call.isError, image: call.images.last)
         case let .result(success, text, cost, seconds):
             Card {
                 HStack {
                     Image(systemName: success ? "checkmark.circle" : "exclamationmark.triangle")
-                    Text(success ? L.t("完成", "Done") : L.t("出错了", "Failed")).font(Theme.display(15))
+                    Text(success ? L.t("完成", "Done") : L.t("这一轮没完成", "This turn didn't finish")).font(Theme.display(15))
                     Spacer()
                     Text([seconds.map { String(format: "%.0fs", $0) }, cost.map { String(format: "$%.3f", $0) }]
                         .compactMap { $0 }.joined(separator: " · "))
@@ -136,22 +177,309 @@ struct TaskDetailView: View {
         }
     }
 
-    private var followBar: some View {
+    @ViewBuilder
+    private func approvalCard(_ request: ApprovalRequest) -> some View {
+        switch request.tool {
+        case "AskUserQuestion":
+            QuestionCard(request: request) { answers in
+                var input = request.input
+                input["answers"] = answers
+                Task { await watcher.answer(request, allow: true, updatedInput: input) }
+            } onSkip: {
+                Task { await watcher.answer(request, allow: false, message: "The user skipped the question.") }
+            }
+        case "ExitPlanMode":
+            PlanCard(request: request) { mode in
+                Task { await watcher.answer(request, allow: true, mode: mode) }
+            } onRevise: { feedback in
+                Task { await watcher.answer(request, allow: false, message: feedback ?? "Keep planning; the user wants changes.") }
+            }
+        default:
+            RemoteApprovalCard(request: request) { allow, message in
+                Task { await watcher.answer(request, allow: allow, message: message) }
+            }
+        }
+    }
+
+    // MARK: - Composer
+
+    /// Slash commands matching what's typed after "/".
+    private var commandSuggestions: [String] {
+        guard draft.hasPrefix("/"), !draft.contains(" ") else { return [] }
+        let typed = draft.dropFirst().lowercased()
+        return watcher.transcript.slashCommands.filter { typed.isEmpty || $0.lowercased().hasPrefix(typed) }.prefix(12).map { $0 }
+    }
+
+    private var canSend: Bool {
+        !watcher.sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+    }
+
+    private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack { ForEach(TaskMode.allCases) { m in Button(m.title) { followMode = m }.buttonStyle(PillButtonStyle(filled: followMode == m)) } }
-            HStack(alignment: .bottom, spacing: 10) {
-                TextField(L.t("接着说（同一个会话）", "Follow up (same session)"), text: $followUp, axis: .vertical)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(TaskMode.allCases) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) }
+                    Menu {
+                        Picker(L.t("思考强度", "Effort"), selection: $effort) {
+                            ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }
+                        }
+                    } label: {
+                        Label(L.t("强度：", "Effort: ") + effort.title, systemImage: "brain").font(Theme.text(13, .medium))
+                    }
+                }
+            }
+            if active, effort.value != watcher.summary?.effort {
+                Text(L.t("思考强度从下一轮开始生效。", "Effort applies from the next run."))
+                    .font(Theme.text(11.5)).foregroundStyle(Theme.haze)
+            }
+            if !commandSuggestions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(commandSuggestions, id: \.self) { command in
+                            Button("/" + command) { draft = "/" + command + " " }.buttonStyle(PillButtonStyle())
+                        }
+                    }
+                }
+            }
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(attachments) { attachment in
+                            AttachmentChip(attachment: attachment) { attachments.removeAll { $0.id == attachment.id } }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                Button { importingFile = true } label: {
+                    Image(systemName: "paperclip").font(.system(size: 18)).frame(width: 28, height: 38)
+                }
+                .accessibilityLabel(L.t("附加文件", "Attach a file"))
+                PhotosPicker(selection: $pickerItems, maxSelectionCount: 4, matching: .images) {
+                    Image(systemName: "photo.on.rectangle").font(.system(size: 18)).frame(width: 28, height: 38)
+                }
+                TextField(active ? L.t("插话，它下一步就会看到；/ 看命令", "Add a message; it sees it at its next step. / for commands")
+                                 : L.t("接着说（同一个会话）；/ 看命令", "Follow up (same session). / for commands"),
+                          text: $draft, axis: .vertical)
                     .lineLimit(1 ... 5).fieldStyle()
-                Button {
-                    let text = followUp
-                    followUp = ""
-                    Task { await watcher.follow(text, mode: followMode) }
-                } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 30)) }
-                    .disabled(followUp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .textInputAutocapitalization(draft.hasPrefix("/") ? .never : .sentences)
+                if active && draft.isEmpty && attachments.isEmpty {
+                    Button { Task { await watcher.interrupt() } } label: {
+                        Image(systemName: "pause.circle.fill").font(.system(size: 30))
+                    }
+                    .accessibilityLabel(L.t("打断", "Interrupt"))
+                } else {
+                    Button {
+                        let text = draft, files = attachments
+                        draft = ""
+                        attachments = []
+                        Task { await watcher.submit(text, attachments: files, mode: mode, effort: effort) }
+                    } label: {
+                        Image(systemName: watcher.sending ? "ellipsis.circle" : "arrow.up.circle.fill").font(.system(size: 30))
+                    }
+                    .disabled(!canSend)
+                }
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(Theme.deep.ignoresSafeArea(edges: .bottom))
+    }
+}
+
+private struct AttachmentChip: View {
+    let attachment: TaskAttachment
+    let onRemove: () -> Void
+
+    var body: some View {
+        Group {
+            if let image = attachment.thumbnail {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                VStack(spacing: 2) {
+                    Image(systemName: "doc")
+                    Text(attachment.name).font(Theme.text(9)).lineLimit(2).multilineTextAlignment(.center)
+                }
+                .padding(4)
+            }
+        }
+        .frame(width: 54, height: 54)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.wash))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(alignment: .topTrailing) {
+            Button(action: onRemove) { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.ink, Theme.page) }
+                .offset(x: 6, y: -6)
+        }
+    }
+}
+
+/// Claude Code's todo list, newest version.
+private struct TodoStrip: View {
+    let todos: [TaskTranscript.Todo]
+    @State private var expanded = false
+
+    var body: some View {
+        let done = todos.filter { $0.status == "completed" }.count
+        let current = todos.first { $0.status == "in_progress" }
+        VStack(alignment: .leading, spacing: 6) {
+            Button { withAnimation { expanded.toggle() } } label: {
+                HStack {
+                    Image(systemName: "checklist")
+                    Text(L.t("待办 \(done)/\(todos.count)", "Todos \(done)/\(todos.count)")).font(Theme.text(13, .medium))
+                    if let current, !expanded {
+                        Text(current.activeForm ?? current.content).font(Theme.text(12.5)).foregroundStyle(Theme.haze).lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.down" : "chevron.up").font(.system(size: 11))
+                }
+            }
+            .buttonStyle(.plain)
+            if expanded {
+                ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: todo.status == "completed" ? "checkmark.circle.fill" : (todo.status == "in_progress" ? "circle.dotted" : "circle"))
+                            .foregroundStyle(todo.status == "in_progress" ? Theme.yellow : Theme.ink)
+                        Text(todo.content).font(Theme.text(13))
+                            .strikethrough(todo.status == "completed")
+                            .foregroundStyle(todo.status == "completed" ? Theme.haze : Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.wash))
+    }
+}
+
+/// Claude Code asks the user to choose (AskUserQuestion).
+private struct QuestionCard: View {
+    let request: ApprovalRequest
+    /// question text -> answer (option labels joined by ", ", or the typed answer).
+    let onAnswer: (JSONValue) -> Void
+    let onSkip: () -> Void
+    @State private var picked: [String: Set<String>] = [:]
+    @State private var typed: [String: String] = [:]
+
+    private struct Option {
+        var label: String
+        var detail: String
+    }
+
+    private struct Question {
+        var text: String
+        var header: String
+        var options: [Option]
+        var multi: Bool
+    }
+
+    private var questions: [Question] {
+        (request.input["questions"]?.arrayValue ?? []).compactMap { q in
+            guard let text = q["question"]?.stringValue else { return nil }
+            let options = (q["options"]?.arrayValue ?? []).compactMap { o -> Option? in
+                o["label"]?.stringValue.map { Option(label: $0, detail: o["description"]?.stringValue ?? "") }
+            }
+            return Question(text: text, header: q["header"]?.stringValue ?? "", options: options, multi: q["multiSelect"] == .bool(true))
+        }
+    }
+
+    private func answer(_ q: Question) -> String {
+        let own = (typed[q.text] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !own.isEmpty { return own }
+        return q.options.map(\.label).filter { picked[q.text]?.contains($0) == true }.joined(separator: ", ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                StatusDot(color: Theme.yellow, busy: true)
+                Text(L.t("Claude Code 问你", "Claude Code asks")).font(Theme.display(15))
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(questions, id: \.text) { q in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(q.text).font(Theme.text(14, .medium)).fixedSize(horizontal: false, vertical: true)
+                            ForEach(q.options, id: \.label) { option in
+                                let on = picked[q.text]?.contains(option.label) == true
+                                Button {
+                                    var set = picked[q.text] ?? []
+                                    if q.multi { if on { set.remove(option.label) } else { set.insert(option.label) } } else { set = [option.label] }
+                                    picked[q.text] = set
+                                    typed[q.text] = ""
+                                } label: {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: on ? (q.multi ? "checkmark.square.fill" : "largecircle.fill.circle") : (q.multi ? "square" : "circle"))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(option.label).font(Theme.text(14))
+                                            if !option.detail.isEmpty, option.detail != option.label {
+                                                Text(option.detail).font(Theme.text(12)).foregroundStyle(Theme.haze)
+                                            }
+                                        }
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            TextField(L.t("或者自己写", "Or type your own answer"), text: Binding(
+                                get: { typed[q.text] ?? "" }, set: { typed[q.text] = $0 }
+                            )).fieldStyle()
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 340)
+            HStack {
+                Button(L.t("不回答", "Skip"), action: onSkip).buttonStyle(PillButtonStyle())
+                Button(L.t("回答", "Answer")) {
+                    var answers: [String: JSONValue] = [:]
+                    for q in questions { answers[q.text] = .string(answer(q)) }
+                    onAnswer(.object(answers))
+                }
+                .buttonStyle(PillButtonStyle(filled: true))
+                .disabled(questions.contains { answer($0).isEmpty })
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.deep))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.yellow.opacity(0.6), lineWidth: 1))
+    }
+}
+
+/// Claude Code finished planning (ExitPlanMode): approve and pick how it works next, or ask for changes.
+private struct PlanCard: View {
+    let request: ApprovalRequest
+    let onApprove: (TaskMode) -> Void
+    let onRevise: (String?) -> Void
+    @State private var mode: TaskMode = .edits
+    @State private var feedback = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                StatusDot(color: Theme.yellow, busy: true)
+                Text(L.t("计划好了，要开始吗？", "The plan is ready. Start?")).font(Theme.display(15))
+            }
+            ScrollView {
+                MarkdownText(text: request.input["plan"]?.stringValue ?? "").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 300)
+            Text(L.t("批准后：", "After approval:")).font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+            HStack {
+                ForEach([TaskMode.ask, .edits, .auto]) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) }
+            }
+            TextField(L.t("要改什么（继续计划时告诉它）", "What to change (sent if you keep planning)"), text: $feedback, axis: .vertical)
+                .lineLimit(1 ... 4).fieldStyle()
+            HStack {
+                Button(L.t("继续改计划", "Keep planning")) { onRevise(feedback.isEmpty ? nil : feedback) }.buttonStyle(PillButtonStyle())
+                Button(L.t("批准，开始做", "Approve and start")) { onApprove(mode) }.buttonStyle(PillButtonStyle(filled: true))
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.deep))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.yellow.opacity(0.6), lineWidth: 1))
     }
 }
 

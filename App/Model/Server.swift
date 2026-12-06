@@ -75,6 +75,26 @@ enum TaskBrowser: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// How hard Claude Code thinks (claude --effort). Empty raw value: Claude Code's default.
+enum TaskEffort: String, CaseIterable, Identifiable {
+    case standard = "", low, medium, high, xhigh, max
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard: return L.t("默认", "Default")
+        case .low: return L.t("低", "Low")
+        case .medium: return L.t("中", "Medium")
+        case .high: return L.t("高", "High")
+        case .xhigh: return L.t("很高", "X-high")
+        case .max: return L.t("最高", "Max")
+        }
+    }
+
+    /// The value cocode-run takes; nil for the default.
+    var value: String? { rawValue.isEmpty ? nil : rawValue }
+}
+
 /// A task as `cocode-run list` / `poll` reports it.
 struct TaskSummary: Codable, Identifiable, Hashable {
     var id: String
@@ -88,6 +108,9 @@ struct TaskSummary: Codable, Identifiable, Hashable {
     var sessionId: String?
     var costUsd: Double?
     var exitCode: Int?
+    var effort: String?
+    /// The running Claude Code takes new messages (cocode-run 4+); nil from older servers.
+    var accepting: Bool?
 
     var isActive: Bool { status == "running" || status == "waiting" }
 
@@ -126,6 +149,8 @@ struct PollResult: Codable {
     var sessionId: String?
     var costUsd: Double?
     var exitCode: Int?
+    var effort: String?
+    var accepting: Bool?
     var approvals: [ApprovalRequest]
     var offset: Int
     var more: Bool
@@ -133,7 +158,8 @@ struct PollResult: Codable {
 
     var summary: TaskSummary {
         TaskSummary(id: id, title: title, cwd: cwd, mode: mode, browser: browser, status: status,
-                    created: created, updated: updated, sessionId: sessionId, costUsd: costUsd, exitCode: exitCode)
+                    created: created, updated: updated, sessionId: sessionId, costUsd: costUsd, exitCode: exitCode,
+                    effort: effort, accepting: accepting)
     }
 }
 

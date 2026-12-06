@@ -11,6 +11,8 @@ enum SSHError: LocalizedError {
     case badReply(String)
     /// A connection-level failure, already explained for the user.
     case connection(String)
+    /// The task's run is ending and takes no more messages; follow up instead.
+    case notRunning
 
     var errorDescription: String? {
         switch self {
@@ -19,6 +21,7 @@ enum SSHError: LocalizedError {
                        "The server's host key changed, which can mean someone is intercepting the connection. Expected \(SSHKeys.fingerprint(openSSHLine: expected)), got \(SSHKeys.fingerprint(openSSHLine: got)). If you reinstalled the server, tap “Forget host key” in its settings.")
         case .noPassword: return L.t("还没填密码", "No password saved")
         case let .remote(message), let .connection(message): return message
+        case .notRunning: return L.t("这一轮已经结束了。", "This run has ended.")
         case let .badReply(text): return L.t("服务器返回了看不懂的内容：", "Unexpected reply from the server: ") + String(text.prefix(300))
         }
     }

@@ -144,7 +144,7 @@ struct RemoteRunner {
     }
 
     /// cocode-run version this app needs (server/cocode-run VERSION).
-    static let requiredVersion = 3
+    static let requiredVersion = 4
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
     /// Replaces ~/.cocode/bin's scripts with the current ones from GitHub. Fast; leaves
@@ -174,27 +174,61 @@ struct RemoteRunner {
         try await call("list")
     }
 
-    func start(id: String, cwd: String, prompt: String, mode: TaskMode, browser: TaskBrowser, model: String?) async throws {
+    func start(id: String, cwd: String, prompt: String, mode: TaskMode, browser: TaskBrowser, model: String?,
+               effort: String?, attachments: [String]) async throws {
         let _: OK = try await call("start", payload: [
             "id": .string(id), "cwd": .string(cwd), "prompt": .string(prompt),
             "mode": .string(mode.rawValue), "browser": .string(browser.rawValue),
-            "model": model.map(JSONValue.string) ?? .null,
+            "model": model.map(JSONValue.string) ?? .null, "effort": effort.map(JSONValue.string) ?? .null,
+            "attachments": .array(attachments.map(JSONValue.string)),
         ])
     }
 
-    func follow(id: String, prompt: String, mode: TaskMode) async throws {
+    func follow(id: String, prompt: String, mode: TaskMode, effort: String?, attachments: [String]) async throws {
         // The nonce lets the server ignore a retry of the same request.
         let _: OK = try await call("follow", payload: ["id": .string(id), "prompt": .string(prompt), "mode": .string(mode.rawValue),
+                                                       "effort": effort.map(JSONValue.string) ?? .null,
+                                                       "attachments": .array(attachments.map(JSONValue.string)),
                                                        "nonce": .string(UUID().uuidString)])
+    }
+
+    enum SendKind: String { case message, interrupt, mode }
+
+    /// To the running Claude Code: a message (it reads it at the next step), an interrupt,
+    /// or a new permission mode. Throws `notRunning` once the run is ending.
+    func send(id: String, kind: SendKind, text: String = "", attachments: [String] = [], mode: TaskMode? = nil) async throws {
+        do {
+            let _: OK = try await call("send", payload: [
+                "id": .string(id), "kind": .string(kind.rawValue), "text": .string(text),
+                "attachments": .array(attachments.map(JSONValue.string)),
+                "mode": mode.map { .string($0.rawValue) } ?? .null, "nonce": .string(UUID().uuidString.replacingOccurrences(of: "-", with: "")),
+            ])
+        } catch SSHError.remote(let message) where message == "not running" {
+            throw SSHError.notRunning
+        }
+    }
+
+    /// Uploads a file for a task message to ~/.cocode/uploads/<random>/<name>; returns its path.
+    func upload(name: String, data: Data) async throws -> String {
+        var safe = String(name.map { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) ? $0 : "_" }.prefix(80))
+        if safe.isEmpty || safe.hasPrefix(".") { safe = "file" + safe }
+        let path = "~/.cocode/uploads/\(UUID().uuidString.prefix(8).lowercased())/\(safe)"
+        try await writeFile(path, data: data)
+        return path
     }
 
     func poll(id: String, offset: Int) async throws -> PollResult {
         try await call("poll", Self.id(id), String(offset))
     }
 
-    func answer(id: String, request: String, allow: Bool, message: String?) async throws {
-        let _: OK = try await call("answer", Self.id(id), Self.id(request),
-                                   Self.encode(["allow": .bool(allow), "message": .string(message ?? "")]))
+    /// updatedInput carries AskUserQuestion's answers; mode is how freely Claude Code
+    /// works after an approved plan.
+    func answer(id: String, request: String, allow: Bool, message: String?, updatedInput: JSONValue? = nil,
+                mode: TaskMode? = nil) async throws {
+        var payload: [String: JSONValue] = ["allow": .bool(allow), "message": .string(message ?? "")]
+        if let updatedInput { payload["updatedInput"] = updatedInput }
+        if let mode { payload["mode"] = .string(mode.rawValue) }
+        let _: OK = try await call("answer", Self.id(id), Self.id(request), Self.encode(payload))
     }
 
     func stop(id: String) async throws {

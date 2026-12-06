@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 /// Claude Code tasks on the current VPS.
@@ -128,6 +129,10 @@ struct NewTaskSheet: View {
     @State private var prompt = ""
     @State private var mode: TaskMode = .ask
     @State private var browser: TaskBrowser = .none
+    @State private var effort: TaskEffort = .standard
+    @State private var attachments: [TaskAttachment] = []
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var importingFile = false
     @State private var starting = false
     @State private var error: String?
     @State private var listing: FolderListing?
@@ -152,6 +157,21 @@ struct NewTaskSheet: View {
                         TextField(L.t("比如：修好登录页的报错，跑一遍测试，提交到新分支并推送", "e.g. Fix the login page error, run the tests, commit to a new branch and push"),
                                   text: $prompt, axis: .vertical)
                             .lineLimit(4 ... 12).fieldStyle()
+                        HStack {
+                            PhotosPicker(selection: $pickerItems, maxSelectionCount: 4, matching: .images) {
+                                Label(L.t("图片", "Photos"), systemImage: "photo.on.rectangle")
+                            }
+                            .buttonStyle(PillButtonStyle())
+                            Button { importingFile = true } label: { Label(L.t("文件", "File"), systemImage: "paperclip") }
+                                .buttonStyle(PillButtonStyle())
+                        }
+                        ForEach(attachments) { attachment in
+                            HStack {
+                                Label(attachment.name, systemImage: attachment.thumbnail == nil ? "doc" : "photo").font(Theme.text(13)).lineLimit(1)
+                                Spacer()
+                                Button { attachments.removeAll { $0.id == attachment.id } } label: { Image(systemName: "xmark.circle") }
+                            }
+                        }
                     }
                     section(L.t("权限", "Permissions")) {
                         HStack { ForEach(TaskMode.allCases) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) } }
@@ -167,6 +187,11 @@ struct NewTaskSheet: View {
                         }
                         Text(L.t("“服务器默认”是一键设置时配的模型。", "Server default is the model set up by Set up."))
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
+                    }
+                    section(L.t("思考强度", "Effort")) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack { ForEach(TaskEffort.allCases) { e in Button(e.title) { effort = e }.buttonStyle(PillButtonStyle(filled: effort == e)) } }
+                        }
                     }
                     section(L.t("浏览器", "Browser")) {
                         HStack { ForEach(TaskBrowser.allCases) { b in Button(b.title) { browser = b }.buttonStyle(PillButtonStyle(filled: browser == b)) } }
@@ -186,10 +211,28 @@ struct NewTaskSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button(L.t("取消", "Cancel")) { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(starting ? L.t("启动中", "Starting") : L.t("开始", "Start")) { Task { await start() } }
-                        .disabled(starting || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(starting || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty))
                 }
             }
             .onAppear { folder = tasks.currentServer?.usableFolders.first ?? "~" }
+            .onChange(of: pickerItems) { _, items in
+                Task {
+                    for item in items {
+                        if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data),
+                           let attachment = TaskAttachment(image: image) {
+                            attachments.append(attachment)
+                        }
+                    }
+                    pickerItems = []
+                }
+            }
+            .fileImporter(isPresented: $importingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                do {
+                    for url in try result.get() { attachments.append(try TaskAttachment(fileURL: url)) }
+                } catch {
+                    self.error = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -236,7 +279,7 @@ struct NewTaskSheet: View {
         defer { starting = false }
         do {
             try await tasks.start(folder: folder.trimmingCharacters(in: .whitespaces), prompt: prompt, mode: mode, browser: browser,
-                                  model: model.isEmpty ? nil : model)
+                                  model: model.isEmpty ? nil : model, effort: effort, attachments: attachments)
             dismiss()
         } catch {
             self.error = error.localizedDescription
