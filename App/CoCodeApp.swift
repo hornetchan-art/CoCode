@@ -33,7 +33,8 @@ struct CoCodeApp: App {
         let tab = UITabBarAppearance()
         tab.configureWithOpaqueBackground()
         tab.backgroundColor = UIColor(Theme.deep)
-        tab.shadowColor = UIColor(Theme.faint)
+        // No line on top: the chat and task composers run straight into the tab bar.
+        tab.shadowColor = .clear
         let item = UITabBarItemAppearance()
         item.normal.iconColor = UIColor(Theme.haze)
         item.normal.titleTextAttributes = [.foregroundColor: UIColor(Theme.haze)]

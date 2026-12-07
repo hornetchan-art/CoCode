@@ -256,36 +256,56 @@ struct TaskDetailView: View {
         return name.hasPrefix("claude-") ? String(name.dropFirst(7)) : name
     }
 
+    /// "上下文 ~45K / 200K", from the main agent's latest request.
+    @ViewBuilder
+    private var contextLabel: some View {
+        let used = watcher.transcript.contextTokens
+        if used > 0 {
+            let window = watcher.transcript.contextWindow
+                ?? ((watcher.summary?.model ?? model).contains("[1m]") ? 1_000_000 : 200_000)
+            Text(L.t("上下文 ", "Context ") + "~\(Self.tokens(used)) / \(Self.tokens(window))")
+                .font(Theme.text(11.5)).monospacedDigit().lineLimit(1).fixedSize()
+                .foregroundStyle(used > window * 6 / 10 ? Theme.orange : Theme.haze)
+        }
+    }
+
+    private static func tokens(_ n: Int) -> String {
+        n >= 1_000_000 && n % 1_000_000 == 0 ? "\(n / 1_000_000)M" : "\(n / 1000)K"
+    }
+
     private var canSend: Bool {
         !watcher.sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
-                    ForEach(TaskMode.allCases) { m in
-                        Button(m.title) {
-                            mode = m
-                            Task { await watcher.changeMode(m) }
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(TaskMode.allCases) { m in
+                            Button(m.title) {
+                                mode = m
+                                Task { await watcher.changeMode(m) }
+                            }
+                            .buttonStyle(PillButtonStyle(filled: mode == m))
                         }
-                        .buttonStyle(PillButtonStyle(filled: mode == m))
-                    }
-                    Menu {
-                        Picker(L.t("模型", "Model"), selection: $model) {
-                            Text(L.t("服务器默认", "Server default")).tag("")
-                            ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
+                        Menu {
+                            Picker(L.t("模型", "Model"), selection: $model) {
+                                Text(L.t("服务器默认", "Server default")).tag("")
+                                ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                            Picker(L.t("思考强度", "Effort"), selection: $effort) {
+                                ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }
+                            }
+                            .pickerStyle(.menu)
+                        } label: {
+                            Label((model.isEmpty ? L.t("默认模型", "Default model") : Self.shortModel(model)) + " · " + effort.title,
+                                  systemImage: "cpu").font(Theme.text(13, .medium))
                         }
-                        .pickerStyle(.menu)
-                        Picker(L.t("思考强度", "Effort"), selection: $effort) {
-                            ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }
-                        }
-                        .pickerStyle(.menu)
-                    } label: {
-                        Label((model.isEmpty ? L.t("默认模型", "Default model") : Self.shortModel(model)) + " · " + effort.title,
-                              systemImage: "cpu").font(Theme.text(13, .medium))
                     }
                 }
+                    contextLabel
             }
             if active, effort.value != watcher.summary?.effort {
                 Text(L.t("思考强度从下一轮开始生效。", "Effort applies from the next run."))
@@ -345,7 +365,7 @@ struct TaskDetailView: View {
     }
 }
 
-private struct AttachmentChip: View {
+struct AttachmentChip: View {
     let attachment: TaskAttachment
     let onRemove: () -> Void
 

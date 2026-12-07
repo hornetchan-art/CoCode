@@ -1,5 +1,6 @@
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// OpenCat-style chat. The assistant can drive the in-app browser and hand
 /// work to Claude Code on the VPS.
@@ -10,6 +11,8 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var images: [UIImage] = []
+    @State private var files: [TaskAttachment] = []
+    @State private var importingFile = false
     @State private var pickingModel = false
     @FocusState private var focused: Bool
 
@@ -105,7 +108,7 @@ struct ChatView: View {
     @ViewBuilder
     private func rowView(_ row: ChatRow) -> some View {
         switch row {
-        case let .user(_, text, images):
+        case let .user(_, text, images, files):
             HStack {
                 Spacer(minLength: 40)
                 VStack(alignment: .trailing, spacing: 4) {
@@ -114,6 +117,7 @@ struct ChatView: View {
                             ForEach(Array(images.enumerated()), id: \.offset) { _, data in Base64Image(data: data, maxHeight: 140) }
                         }
                     }
+                    ForEach(files, id: \.self) { Label($0, systemImage: "paperclip").font(Theme.text(12.5)) }
                     if !text.isEmpty {
                         Text(text).font(Theme.text(15.5)).textSelection(.enabled)
                     }
@@ -166,9 +170,12 @@ struct ChatView: View {
                         .foregroundStyle(used > limit * 6 / 10 ? Theme.orange : Theme.haze)
                 }
             }
-            if !images.isEmpty {
+            if !images.isEmpty || !files.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
+                        ForEach(files) { file in
+                            AttachmentChip(attachment: file) { files.removeAll { $0.id == file.id } }
+                        }
                         ForEach(Array(images.enumerated()), id: \.offset) { index, image in
                             Image(uiImage: image).resizable().scaledToFill().frame(width: 54, height: 54)
                                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -184,9 +191,13 @@ struct ChatView: View {
                     .padding(.top, 6)
                 }
             }
-            HStack(alignment: .bottom, spacing: 10) {
+            HStack(alignment: .bottom, spacing: 8) {
+                Button { importingFile = true } label: {
+                    Image(systemName: "paperclip").font(.system(size: 18)).frame(width: 28, height: 38)
+                }
+                .accessibilityLabel(L.t("附加文件", "Attach a file"))
                 PhotosPicker(selection: $pickerItems, maxSelectionCount: 4, matching: .images) {
-                    Image(systemName: "photo.on.rectangle").font(.system(size: 18)).frame(width: 34, height: 38)
+                    Image(systemName: "photo.on.rectangle").font(.system(size: 18)).frame(width: 28, height: 38)
                 }
                 .onChange(of: pickerItems) { _, items in
                     Task {
@@ -208,18 +219,36 @@ struct ChatView: View {
                     }
                 } else {
                     Button {
-                        chat.send(draft, images: images)
+                        chat.send(draft, images: images, files: files)
                         draft = ""
                         images = []
+                        files = []
                     } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 30))
                     }
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty && files.isEmpty)
                 }
             }
         }
         .composerBox()
         .sheet(isPresented: $pickingModel) { ModelPicker() }
+        .fileImporter(isPresented: $importingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            do {
+                for url in try result.get() {
+                    let file = try TaskAttachment(fileURL: url)
+                    if let image = UIImage(data: file.data) {
+                        images.append(image)
+                    } else if ChatEngine.canAttach(file) {
+                        files.append(file)
+                    } else {
+                        chat.error = L.t("\(file.name) 发不了：对话里只能附图片、PDF 和 500 KB 以内的文本文件。",
+                                         "Can't attach \(file.name): chats take images, PDFs and text files up to 500 KB.")
+                    }
+                }
+            } catch {
+                chat.error = error.localizedDescription
+            }
+        }
     }
 
     private var conversationMenu: some View {

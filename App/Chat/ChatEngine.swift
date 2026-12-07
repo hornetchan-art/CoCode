@@ -79,9 +79,9 @@ final class ChatEngine: ObservableObject {
 
     // MARK: - Sending
 
-    func send(_ text: String, images: [UIImage] = []) {
+    func send(_ text: String, images: [UIImage] = [], files: [TaskAttachment] = []) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !trimmed.isEmpty || !images.isEmpty else { return }
+        guard !busy, !trimmed.isEmpty || !images.isEmpty || !files.isEmpty else { return }
         if current == nil { newConversation() }
         guard let id = currentID else { return }
 
@@ -89,10 +89,11 @@ final class ChatEngine: ObservableObject {
             guard let data = Self.jpeg(image) else { return nil }
             return ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": .string(data.base64EncodedString())]]
         }
+        content += files.map(Self.fileBlock)
         if !trimmed.isEmpty { content.append(["type": "text", "text": .string(trimmed)]) }
         mutate(id) { conversation in
             conversation.messages.append(["role": "user", "content": .array(content)])
-            if conversation.title.isEmpty { conversation.title = String(trimmed.prefix(40)) }
+            if conversation.title.isEmpty { conversation.title = String((trimmed.isEmpty ? files.first?.name ?? "" : trimmed).prefix(40)) }
         }
         // Busy right away, so a second tap can't start another loop while models load.
         busy = true
@@ -300,6 +301,25 @@ final class ChatEngine: ObservableObject {
 
     private func refreshContextTokens() {
         contextTokens = current?.estimatedTokens() ?? 0
+    }
+
+    /// Whether a picked file can go into a chat: a PDF, or text (UTF-8).
+    static func canAttach(_ file: TaskAttachment) -> Bool {
+        file.isPDF || (file.data.count <= maxTextFileBytes && String(data: file.data, encoding: .utf8) != nil)
+    }
+
+    /// 500 KB of text is roughly 170K tokens, about a whole context.
+    static let maxTextFileBytes = 500 * 1024
+
+    /// A PDF becomes a document block; text is inlined, wrapped in a <file> tag that
+    /// `ChatRow` shows as the file's name.
+    private static func fileBlock(_ file: TaskAttachment) -> JSONValue {
+        if file.isPDF {
+            return ["type": "document", "title": .string(file.name),
+                    "source": ["type": "base64", "media_type": "application/pdf", "data": .string(file.data.base64EncodedString())]]
+        }
+        let text = String(decoding: file.data, as: UTF8.self)
+        return ["type": "text", "text": .string("\(ChatRow.fileTagPrefix)\(file.name)\">\n\(text)\n</file>")]
     }
 
     /// Downscaled to 1568 px on the long side, the size Claude reads images at.
