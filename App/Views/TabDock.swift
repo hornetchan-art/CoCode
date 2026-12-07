@@ -58,30 +58,32 @@ struct TabDock<Above: View, Composer: View>: View {
         ]
     }
 
+    /// Space between the box's edge and everything inside it, on all four sides.
+    private static let inset: CGFloat = 10
     private let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
     var body: some View {
-        VStack(spacing: 4) {
-            above.padding(.horizontal, 24)
+        VStack(spacing: 6) {
+            above.padding(.horizontal, 12 + Self.inset)
             box
         }
+        .padding(.top, 6)
+        // Opaque, so scrolled content doesn't show through around the box or behind `above`.
+        .background(Theme.page.ignoresSafeArea(edges: .bottom))
     }
 
     private var box: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 8) {
             composer
             HStack(spacing: 4) {
                 ForEach(items) { item in tabButton(item) }
             }
-            .padding(.top, 4)
-            .padding(.bottom, 2)
         }
-        .padding(.horizontal, 8)
-        .padding(.top, 6)
+        .padding(Self.inset)
         .background(shape.fill(Theme.deep))
         .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
         .padding(.horizontal, 12)
-        .padding(.bottom, 4)
+        .padding(.bottom, 6)
     }
 
     private func tabButton(_ item: Item) -> some View {
@@ -96,7 +98,7 @@ struct TabDock<Above: View, Composer: View>: View {
                 Text(item.title).font(Theme.text(11))
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 50)
+            .frame(height: 48)
             .background(Capsule().fill(selected ? Theme.ink.opacity(0.14) : Color.clear))
             .overlay(alignment: .topTrailing) {
                 if badge > 0 {

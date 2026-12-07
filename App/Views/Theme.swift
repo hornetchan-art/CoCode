@@ -104,7 +104,7 @@ struct FieldStyle: ViewModifier {
 struct ComposerBox: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .padding(.horizontal, 6).padding(.top, 4).padding(.bottom, 2)
+            .padding(.horizontal, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

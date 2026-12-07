@@ -76,7 +76,11 @@ struct TaskDetailView: View {
         }
         .tabDock {
             if watcher.summary != nil {
-                contextLabel.frame(maxWidth: .infinity, alignment: .trailing)
+                HStack {
+                    modelMenu
+                    Spacer(minLength: 8)
+                    contextLabel
+                }
             }
         } composer: {
             if watcher.summary != nil { composer }
@@ -282,35 +286,55 @@ struct TaskDetailView: View {
         !watcher.sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
 
+    /// Model and effort, shown above the composer box next to the context label.
+    private var modelMenu: some View {
+        Menu {
+            Picker(L.t("模型", "Model"), selection: $model) {
+                Text(L.t("服务器默认", "Server default")).tag("")
+                ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
+            }
+            .pickerStyle(.menu)
+            Picker(L.t("思考强度", "Effort"), selection: $effort) {
+                ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "cpu").font(.system(size: 11))
+                Text((model.isEmpty ? L.t("默认模型", "Default model") : Self.shortModel(model)) + " · " + effort.title)
+                    .font(Theme.text(12.5, .medium)).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(Theme.haze)
+        }
+    }
+
+    /// The four modes side by side, sized to fit the box so none is cut off at the edge.
+    private var modeRow: some View {
+        HStack(spacing: 4) {
+            ForEach(TaskMode.allCases) { m in
+                Button {
+                    mode = m
+                    Task { await watcher.changeMode(m) }
+                } label: {
+                    Text(m.title)
+                        .font(Theme.text(12.5, .medium)).lineLimit(1).minimumScaleFactor(0.8)
+                        .foregroundStyle(mode == m ? Theme.page : Theme.ink)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                        .background(Capsule().fill(mode == m ? Theme.ink : Color.clear))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(mode == m ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .overlay(Capsule().strokeBorder(Theme.faint, lineWidth: 1))
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
-                        ForEach(TaskMode.allCases) { m in
-                            Button(m.title) {
-                                mode = m
-                                Task { await watcher.changeMode(m) }
-                            }
-                            .buttonStyle(PillButtonStyle(filled: mode == m))
-                        }
-                        Menu {
-                            Picker(L.t("模型", "Model"), selection: $model) {
-                                Text(L.t("服务器默认", "Server default")).tag("")
-                                ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
-                            }
-                            .pickerStyle(.menu)
-                            Picker(L.t("思考强度", "Effort"), selection: $effort) {
-                                ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }
-                            }
-                            .pickerStyle(.menu)
-                        } label: {
-                            Label((model.isEmpty ? L.t("默认模型", "Default model") : Self.shortModel(model)) + " · " + effort.title,
-                                  systemImage: "cpu").font(Theme.text(13, .medium))
-                        }
-                    }
-                }
-            }
+            modeRow
             if active, effort.value != watcher.summary?.effort {
                 Text(L.t("思考强度从下一轮开始生效。", "Effort applies from the next run."))
                     .font(Theme.text(11.5)).foregroundStyle(Theme.haze)
