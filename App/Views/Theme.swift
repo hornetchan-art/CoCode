@@ -99,17 +99,13 @@ struct FieldStyle: ViewModifier {
     }
 }
 
-/// The bottom input area of the chat and task screens: a rounded card in the
-/// tab bar's color, inset from the screen edges.
+/// The bottom input area of the chat and task screens. It sits inside the
+/// tab dock's rounded box, so it draws no box of its own.
 struct ComposerBox: ViewModifier {
-    private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-
     func body(content: Content) -> some View {
         content
-            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
+            .padding(.horizontal, 6).padding(.top, 4).padding(.bottom, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(Theme.deep))
-            .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
     }
 }
 

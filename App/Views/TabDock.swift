@@ -27,16 +27,24 @@ extension View {
 
     /// The bottom dock: `composer` on top, the tab row under it, both in one rounded box.
     func tabDock<Composer: View>(@ViewBuilder composer: () -> Composer) -> some View {
+        tabDock(above: { EmptyView() }, composer: composer)
+    }
+
+    /// The bottom dock with `above` drawn outside the box, just over its top edge.
+    func tabDock<Above: View, Composer: View>(@ViewBuilder above: () -> Above,
+                                              @ViewBuilder composer: () -> Composer) -> some View
+    {
         safeAreaInset(edge: .bottom, spacing: 0) {
-            TabDock(composer: composer())
+            TabDock(above: above(), composer: composer())
         }
     }
 }
 
 /// The tab row, drawn inside the same rounded box as the screen's composer.
-struct TabDock<Composer: View>: View {
+struct TabDock<Above: View, Composer: View>: View {
     @Environment(\.tabSelection) private var selection
     @EnvironmentObject private var tasks: TaskCenter
+    let above: Above
     let composer: Composer
 
     private struct Item: Identifiable {
@@ -58,6 +66,13 @@ struct TabDock<Composer: View>: View {
     private let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
     var body: some View {
+        VStack(spacing: 4) {
+            above.padding(.horizontal, 24)
+            box
+        }
+    }
+
+    private var box: some View {
         VStack(spacing: 0) {
             composer
             HStack(spacing: 4) {

@@ -74,7 +74,13 @@ struct TaskDetailView: View {
                 approvalCard(request).padding(.horizontal, 14).padding(.bottom, 8)
             }
         }
-        .tabDock { if watcher.summary != nil { composer } }
+        .tabDock {
+            if watcher.summary != nil {
+                contextLabel.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        } composer: {
+            if watcher.summary != nil { composer }
+        }
         .pageStyle()
         .navigationTitle(watcher.summary?.title ?? "")
         .navigationBarTitleDisplayMode(.inline)
@@ -304,8 +310,6 @@ struct TaskDetailView: View {
                         }
                     }
                 }
-                contextLabel
-                    .layoutPriority(1)
             }
             if active, effort.value != watcher.summary?.effort {
                 Text(L.t("思考强度从下一轮开始生效。", "Effort applies from the next run."))

@@ -43,7 +43,7 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
         let config = WKWebViewConfiguration()
         config.websiteDataStore = isPrivate ? .nonPersistent() : .default()
         config.allowsInlineMediaPlayback = true
-        if blocksAds, let adRules { config.userContentController.add(adRules) }
+        if blocksAds, !needsHumanCheck, let adRules { config.userContentController.add(adRules) }
         // A real initial size: snapshots and layout code misbehave with a zero frame.
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: config)
         view.navigationDelegate = self
@@ -74,11 +74,27 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
         "taboola.com", "outbrain.com", "criteo.com", "adnxs.com", "adsrvr.org", "moatads.com",
     ]
 
+    /// Human-check services. A later `ignore-previous-rules` rule lets these through even if an ad rule matches.
+    private static let challengeDomains = [
+        "challenges.cloudflare.com", "hcaptcha.com", "recaptcha.net", "google.com/recaptcha", "gstatic.com/recaptcha",
+    ]
+
+    /// Matches the domain itself and its subdomains, but not lookalikes such as `notdoubleclick.net`.
+    private static func hostFilter(_ domain: String) -> String {
+        let parts = domain.split(separator: "/", maxSplits: 1).map(String.init)
+        let host = NSRegularExpression.escapedPattern(for: parts[0])
+        let path = parts.count > 1 ? "/" + NSRegularExpression.escapedPattern(for: parts[1]) : "[:/]"
+        return "^[^:]+://+([^:/]+\\.)?" + host + path
+    }
+
     private func compileAdRules() {
-        let rules: [[String: Any]] = Self.adDomains.map { domain in
-            ["trigger": ["url-filter": "^https?://[^/]*" + NSRegularExpression.escapedPattern(for: domain)],
-             "action": ["type": "block"]]
+        let block: [[String: Any]] = Self.adDomains.map {
+            ["trigger": ["url-filter": Self.hostFilter($0)], "action": ["type": "block"]]
         }
+        let allow: [[String: Any]] = Self.challengeDomains.map {
+            ["trigger": ["url-filter": Self.hostFilter($0)], "action": ["type": "ignore-previous-rules"]]
+        }
+        let rules = block + allow
         guard let data = try? JSONSerialization.data(withJSONObject: rules),
               let json = String(data: data, encoding: .utf8) else { return }
         WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "CoCodeAds", encodedContentRuleList: json) { [weak self] list, _ in
@@ -90,10 +106,11 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
         }
     }
 
+    /// Rules are off while a human-check page is showing, so nothing it loads gets blocked.
     private func syncAdRules() {
         let controller = webView.configuration.userContentController
         controller.removeAllContentRuleLists()
-        if blocksAds, let adRules { controller.add(adRules) }
+        if blocksAds, !needsHumanCheck, let adRules { controller.add(adRules) }
     }
 
     // MARK: - Navigation
@@ -190,7 +207,11 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
         isLoading = webView.isLoading
         canGoBack = webView.canGoBack
         let host = webView.url?.host?.lowercased() ?? ""
-        needsHumanCheck = host == "challenges.cloudflare.com" || title.lowercased().hasPrefix("just a moment")
+        let check = host == "challenges.cloudflare.com" || title.lowercased().hasPrefix("just a moment")
+        if check != needsHumanCheck {
+            needsHumanCheck = check
+            syncAdRules()
+        }
     }
 }
 
