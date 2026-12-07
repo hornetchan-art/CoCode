@@ -17,12 +17,16 @@ struct RemoteRunner {
 
     /// Runs a shell command for the chat assistant. The script travels as base64
     /// and runs in a login bash (so PATH matches an interactive login), under
-    /// `timeout` so a stuck command can't hang the app.
+    /// `timeout` so a stuck command can't hang the app. It runs from a temp file with
+    /// stdin closed: piped into bash, a command that reads stdin (ssh, cat, read) would
+    /// swallow the script's remaining lines.
     func shell(_ command: String, timeoutSeconds: Int) async throws -> CommandOutput {
         let script = Data((Self.sudoShim + "\n" + command).utf8).base64EncodedString()
         let seconds = max(5, min(timeoutSeconds, 1800))
-        return try await session.run("echo \(script) | base64 -d | timeout -k 5 \(seconds) bash -l 2>&1; echo \"__cocode_exit=$?\"",
-                                     idempotent: false)
+        return try await session.run(
+            "f=$(mktemp) && echo \(script) | base64 -d > \"$f\" && timeout -k 5 \(seconds) bash -l \"$f\" < /dev/null 2>&1; "
+                + "code=$?; rm -f \"$f\"; echo \"__cocode_exit=$code\"",
+            idempotent: false)
     }
 
     // MARK: - Interactive terminal for the chat assistant (tmux, plain shell)
@@ -248,7 +252,7 @@ struct RemoteRunner {
     }
 
     /// cocode-run version this app needs and ships (server/cocode-run VERSION).
-    static let requiredVersion = 7
+    static let requiredVersion = 8
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
     static let scriptNames = ["cocode-run", "cocode-approve"]

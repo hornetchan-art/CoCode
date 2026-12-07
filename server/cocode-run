@@ -45,7 +45,7 @@ import sys
 import time
 
 # Bump when the app depends on a change here; the app updates older copies.
-VERSION = 7
+VERSION = 8
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")
@@ -532,8 +532,17 @@ def cmd_supervise(task_id):
 
     # Own process group, so stop can end claude and its MCP servers together
     # while this supervisor survives to record the session id.
-    process = subprocess.Popen(cmd, cwd=meta["cwd"], env=env, stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        process = subprocess.Popen(cmd, cwd=meta["cwd"], env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    except OSError as error:
+        # Most often the task's folder was moved or deleted before a follow-up.
+        if display and display[0]:
+            display[0].kill()
+            display[0].wait()
+        note("error", "Couldn't start Claude Code in %s: %s" % (meta["cwd"], error.strerror or error))
+        finish(meta_path, "failed", 1)
+        return
     meta["claudePid"] = process.pid
     write_json(meta_path, meta)
 

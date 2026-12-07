@@ -59,12 +59,12 @@ struct TabDock<Above: View, Composer: View>: View {
     }
 
     /// Space between the box's edge and everything inside it, on all four sides.
-    private static let inset: CGFloat = 10
+    private let inset: CGFloat = 10
     private let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
     var body: some View {
         VStack(spacing: 6) {
-            above.padding(.horizontal, 12 + Self.inset)
+            above.padding(.horizontal, 12 + inset)
             box
         }
         .padding(.top, 6)
@@ -79,7 +79,7 @@ struct TabDock<Above: View, Composer: View>: View {
                 ForEach(items) { item in tabButton(item) }
             }
         }
-        .padding(Self.inset)
+        .padding(inset)
         .background(shape.fill(Theme.deep))
         .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
         .padding(.horizontal, 12)
