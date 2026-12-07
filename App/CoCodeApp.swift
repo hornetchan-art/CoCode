@@ -51,13 +51,14 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        // Every page stays alive, as with a TabView, so drafts and scroll positions survive a switch.
-        // Each page draws its own bottom dock (TabDock), which holds the tab row.
-        ZStack {
-            ChatView(tab: $tab).page(tab == .chat)
-            TasksView().page(tab == .tasks)
-            BrowserView().page(tab == .browser)
-            SettingsView().page(tab == .settings)
+        // A TabView keeps every page alive and only the open one in the window. Its own tab bar is
+        // hidden (see tabDock); each page draws a bottom dock (TabDock) that holds the tab row.
+        // Keeping all four NavigationStacks on screen at once, in a ZStack, crashed UIKit's layout.
+        TabView(selection: $tab) {
+            ChatView(tab: $tab).tag(Tab.chat)
+            TasksView().tag(Tab.tasks)
+            BrowserView().tag(Tab.browser)
+            SettingsView().tag(Tab.settings)
         }
         .environment(\.tabSelection, $tab)
         .tint(Theme.ink)

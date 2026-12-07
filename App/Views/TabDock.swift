@@ -13,13 +13,6 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// Shows a page when it's the selected tab and keeps it out of hit testing and VoiceOver otherwise.
-    func page(_ visible: Bool) -> some View {
-        opacity(visible ? 1 : 0)
-            .allowsHitTesting(visible)
-            .accessibilityHidden(!visible)
-    }
-
     /// The bottom dock with only the tab row.
     func tabDock() -> some View {
         tabDock { EmptyView() }
@@ -34,9 +27,11 @@ extension View {
     func tabDock<Above: View, Composer: View>(@ViewBuilder above: () -> Above,
                                               @ViewBuilder composer: () -> Composer) -> some View
     {
-        safeAreaInset(edge: .bottom, spacing: 0) {
-            TabDock(above: above(), composer: composer())
-        }
+        // Hidden here rather than once in RootView so pushed screens (task detail) hide it too.
+        toolbar(.hidden, for: .tabBar)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                TabDock(above: above(), composer: composer())
+            }
     }
 }
 
