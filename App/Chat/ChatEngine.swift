@@ -304,10 +304,6 @@ final class ChatEngine: ObservableObject {
 
     /// Downscaled to 1568 px on the long side, the size Claude reads images at.
     private static func jpeg(_ image: UIImage) -> Data? {
-        let longest = max(image.size.width, image.size.height)
-        let scale = min(1, 1568 / max(1, longest))
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let resized = UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        return resized.jpegData(compressionQuality: 0.75)
+        TaskAttachment.downscaled(image).jpegData(compressionQuality: 0.75)
     }
 }

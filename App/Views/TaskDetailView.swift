@@ -138,7 +138,15 @@ struct TaskDetailView: View {
                     Spacer(minLength: 40)
                     VStack(alignment: .leading, spacing: 4) {
                         if !text.isEmpty { Text(text).font(Theme.text(15)) }
-                        ForEach(files, id: \.self) { Label($0, systemImage: "paperclip").font(Theme.text(12.5)) }
+                        let photos = files.filter(RemoteImageThumb.isImage)
+                        if !photos.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) { ForEach(photos, id: \.self) { RemoteImageThumb(path: $0) } }
+                            }
+                        }
+                        ForEach(files.filter { !RemoteImageThumb.isImage($0) }, id: \.self) {
+                            Label(($0 as NSString).lastPathComponent, systemImage: "paperclip").font(Theme.text(12.5))
+                        }
                     }
                     .foregroundStyle(Theme.page)
                     .padding(.horizontal, 13).padding(.vertical, 9)
@@ -293,7 +301,7 @@ private struct AttachmentChip: View {
     var body: some View {
         Group {
             if let image = attachment.thumbnail {
-                Image(uiImage: image).resizable().scaledToFill()
+                Image(uiImage: image).resizable().scaledToFill().opensImage(image)
             } else {
                 VStack(spacing: 2) {
                     Image(systemName: "doc")
