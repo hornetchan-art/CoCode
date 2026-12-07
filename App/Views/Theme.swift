@@ -99,21 +99,19 @@ struct FieldStyle: ViewModifier {
     }
 }
 
-/// The bottom input area of the chat and task screens: a panel in the tab bar's
-/// color, rounded on top, that runs into the tab bar so the two read as one.
+/// The bottom input area of the chat and task screens: a rounded card in the
+/// tab bar's color, inset from the screen edges.
 struct ComposerBox: ViewModifier {
-    private let shape = UnevenRoundedRectangle(topLeadingRadius: 20, topTrailingRadius: 20, style: .continuous)
+    private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
     func body(content: Content) -> some View {
         content
-            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 6)
+            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(shape.fill(Theme.deep).ignoresSafeArea(edges: .bottom))
-            .overlay(alignment: .top) {
-                // Only the top edge gets a line; the bottom joins the tab bar.
-                shape.stroke(Theme.faint, lineWidth: 1)
-                    .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35)))
-            }
+            .background(shape.fill(Theme.deep))
+            .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
     }
 }
 

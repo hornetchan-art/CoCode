@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Runs one command as root only after the user approves it on their phone.
+
+The CoCode app installs this (while logged in as root) together with:
+  /usr/local/sbin/cocode-sudo   this file, root-owned
+  /etc/cocode/sudo.key          a secret shared with the phone; root-only
+  /etc/sudoers.d/cocode         <user> may run this file as root, and nothing else
+
+`sudo` is a shim in ~/.cocode/shim (written by cocode-run and the app) that runs
+  sudo -n /usr/local/sbin/cocode-sudo --task <id|chat> -- [sudo options] command...
+This writes a "Sudo" request into the task's approvals/ folder (or, for the
+chat's commands, ~/.cocode/sudo/), where the app shows it, and waits. The command runs only if the answer
+carries HMAC-SHA256(key, "cocode-sudo-allow\\n" + message), where message is the
+exact request this process wrote. The task user can't read the key, so neither it
+nor Claude Code can approve on the user's behalf, and changing the request the
+phone sees just makes the signature fail.
+
+All file access in the task folder happens with the task user's privileges, so
+links planted there can't make root read or write anything else.
+
+Python 3.8+ standard library only.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import secrets
+import shlex
+import signal
+import stat
+import sys
+import time
+
+KEY_FILE = "/etc/cocode/sudo.key"
+TIMEOUT = 10 * 60
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+DOMAIN = b"cocode-sudo-allow\n"
+
+
+def die(message, code=1):
+    sys.stderr.write("sudo: " + message + "\n")
+    sys.exit(code)
+
+
+def parse(argv):
+    """--task <id> -- [-u user] [-n|-E|-H] command... -> (task, target user, command)."""
+    args = list(argv)
+    task = ""
+    if args[:1] == ["--task"]:
+        task = args[1] if len(args) > 1 else ""
+        args = args[2:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    target = "root"
+    while args and args[0].startswith("-"):
+        option = args.pop(0)
+        if option == "--":
+            break
+        if option in ("-n", "-E", "-H", "--preserve-env", "--non-interactive"):
+            continue  # The environment is always a clean one; nothing here ever prompts.
+        if option == "-u" and args:
+            target = args.pop(0)
+        elif option.startswith("-u") and len(option) > 2:
+            target = option[2:]
+        elif option.startswith("--user="):
+            target = option[7:]
+        else:
+            die("option %s isn't available here. Use: sudo [-u user] command ..." % option, 2)
+    if not args:
+        die("usage: sudo [-u user] command ...  (every command is approved on the phone)", 2)
+    return task, target, args
+
+
+class AsUser:
+    """Runs the with-block with the task user's effective ids."""
+
+    def __init__(self, account):
+        self.account = account
+
+    def __enter__(self):
+        os.setegid(self.account.pw_gid)
+        os.seteuid(self.account.pw_uid)
+
+    def __exit__(self, *_):
+        os.seteuid(0)
+        os.setegid(0)
+
+
+def read_key():
+    try:
+        fd = os.open(KEY_FILE, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        die("sudo approval isn't set up on this server (no %s). Run Set up in the CoCode app as root." % KEY_FILE)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != 0 or info.st_mode & 0o077:
+            die("%s must belong to root and be readable by root only." % KEY_FILE)
+        raw = os.read(fd, 4096).decode("ascii", "replace").strip()
+    finally:
+        os.close(fd)
+    try:
+        key = bytes.fromhex(raw)
+    except ValueError:
+        key = b""
+    if len(key) < 32:
+        die("%s doesn't hold a valid key. Run Set up in the CoCode app as root." % KEY_FILE)
+    return key
+
+
+def write_file(path, data):
+    """Creates a new file (never follows or replaces a link), as the current euid."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.rename(tmp, path)
+
+
+def read_answer(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            return json.loads(f.read(65536).decode("utf-8"))
+    except ValueError:
+        return None
+
+
+def main():
+    if os.geteuid() != 0:
+        die("cocode-sudo must be started through sudo.")
+    try:
+        account = pwd.getpwuid(int(os.environ["SUDO_UID"]))
+    except (KeyError, ValueError):
+        die("cocode-sudo must be started through sudo.")
+    task, target, command = parse(sys.argv[1:])
+    try:
+        runas = pwd.getpwnam(target)
+    except KeyError:
+        die("unknown user %s" % target)
+    task = task or "chat"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task):
+        die("bad task id")
+    key = read_key()
+
+    # The chat's commands (vps_run_command, the terminal, background jobs) share one queue,
+    # which the app watches while it runs them; tasks use their own approvals folder.
+    if task == "chat":
+        folder = os.path.join(account.pw_dir, ".cocode", "sudo")
+    else:
+        folder = os.path.join(account.pw_dir, ".cocode", "tasks", task, "approvals")
+    cwd = os.getcwd()
+    req_id = "sudo-" + secrets.token_hex(8)
+    message = json.dumps({"v": 1, "id": req_id, "nonce": secrets.token_hex(16), "user": target,
+                          "argv": command, "cwd": cwd, "host": os.uname().nodename},
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    request = {"id": req_id, "tool": "Sudo", "time": time.time(), "input": {
+        # What the phone shows and signs is `message`; `command` is a readable copy for logs.
+        "command": shlex.join(command), "user": target, "cwd": cwd,
+        "message": base64.b64encode(message).decode("ascii"),
+    }}
+    request_path = os.path.join(folder, req_id + ".json")
+    answer_path = os.path.join(folder, req_id + ".answer")
+
+    with AsUser(account):
+        if task == "chat":
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+        if not os.path.isdir(folder):
+            die("no CoCode task %s on this server." % task)
+        write_file(request_path, json.dumps(request, ensure_ascii=False).encode("utf-8"))
+
+    def cancel(*_):
+        # Claude Code gave up (timeout, interrupt): take the card off the phone.
+        with AsUser(account):
+            if not os.path.exists(answer_path):
+                try:
+                    write_file(answer_path, b'{"allow": false, "message": "Cancelled.", "cancelled": true}')
+                except OSError:
+                    pass
+        os._exit(130)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, cancel)
+
+    sys.stderr.write("sudo: waiting for approval on the phone: %s\n" % shlex.join(command))
+    sys.stderr.flush()
+    deadline = time.time() + TIMEOUT
+    answer = None
+    while time.time() < deadline:
+        with AsUser(account):
+            answer = read_answer(answer_path)
+        if answer is not None:
+            break
+        time.sleep(0.5)
+    else:
+        with AsUser(account):
+            try:
+                write_file(answer_path, b'{"allow": false, "message": "No answer within 10 minutes."}')
+            except OSError:
+                pass
+        die("no answer from the phone within 10 minutes; not run.")
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+    if not answer.get("allow"):
+        reason = answer.get("message") or "the user declined"
+        die("not run: %s" % reason)
+    expected = hmac.new(key, DOMAIN + message, hashlib.sha256).hexdigest()
+    signature = answer.get("signature")
+    if not isinstance(signature, str) or not hmac.compare_digest(signature.lower(), expected):
+        die("not run: the approval wasn't signed by the phone.")
+
+    env = {"PATH": SAFE_PATH, "HOME": runas.pw_dir, "USER": runas.pw_name, "LOGNAME": runas.pw_name,
+           "SHELL": runas.pw_shell or "/bin/sh", "SUDO_USER": account.pw_name,
+           "SUDO_UID": str(account.pw_uid), "SUDO_GID": str(account.pw_gid)}
+    for name in ("TERM", "LANG", "LC_ALL", "LC_CTYPE"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    if runas.pw_uid != 0:
+        os.initgroups(runas.pw_name, runas.pw_gid)
+        os.setgid(runas.pw_gid)
+        os.setuid(runas.pw_uid)
+    else:
+        os.setgroups([0])
+    try:
+        os.execvpe(command[0], command, env)
+    except OSError as error:
+        die("%s: %s" % (command[0], error.strerror), 127)
+
+
+if __name__ == "__main__":
+    main()

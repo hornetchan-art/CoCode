@@ -27,6 +27,8 @@ The app runs `cocode-run` over SSH. Each task gets a folder in `~/.cocode/tasks/
 
 When a task asks first, Claude Code calls the `cocode-approve` MCP tool. It writes the request to the task folder and waits until the phone writes an answer. The same tool carries Claude Code's questions (AskUserQuestion) and plan approvals (ExitPlanMode). Messages go to Claude Code on stdin as stream-json, so `cocode-run send` can add a message, interrupt, or change the mode while a run is going.
 
+`sudo` in a task, and in the chat's VPS commands and terminal, always asks the phone, in every mode including Allow all. Set up (as root) installs `server/cocode-sudo` to `/usr/local/sbin`, a key readable only by root in `/etc/cocode/sudo.key`, and a sudoers rule that lets `cocode` run that one program as root and nothing else. A task's `sudo` goes through it: it writes a Sudo request to the task folder and runs the command only if the answer carries an HMAC of that exact request made with the key, which the phone keeps in its Keychain. The task user can't read the key, so Claude Code can't approve its own sudo, and editing the request on the server only makes the check fail.
+
 ## Set up the VPS
 
 Use a regular user, not root. Claude Code refuses the "Allow all" mode as root.
@@ -40,7 +42,7 @@ To use an API key or a compatible gateway instead, open the server in the app an
 
 The installer adds Claude Code and the CoCode scripts. With root or passwordless sudo it also adds curl and python3 if missing, a 2 GB swap file on machines with under 2 GB of memory and no swap, Node.js 24, and Chrome plus Xvfb for the VPS browser, which runs headed in a private virtual display (skipped under 1.5 GB of memory; `COCODE_CHROME=1` forces it). If the official Claude Code installer fails or takes over 5 minutes, it falls back to npm.
 
-Easier: add the server in the app and tap **Set up**. Logged in as root, it installs the system parts, creates a regular user `cocode` with the phone's key, switches to it, and installs Claude Code there. The install runs in the background on the server, so closing the app doesn't stop it. If a step fails, ask the chat to finish the setup; it can run commands on the server with your approval. The app's server settings also have an "Install on server" button that runs the same command.
+Easier: add the server in the app and tap **Set up**. Logged in as root, it installs the system parts, creates a regular user `cocode` with the phone's key, sets up phone-approved sudo for it, switches to it, and installs Claude Code there. The install runs in the background on the server, so closing the app doesn't stop it. If a step fails, ask the chat to finish the setup; it can run commands on the server with your approval. The app's server settings also have an "Install on server" button that runs the same command.
 
 Then in the app go to Settings, copy the phone's SSH public key, and add it on the VPS:
 
@@ -79,7 +81,7 @@ To build locally: `brew install xcodegen && xcodegen && open CoCode.xcodeproj`.
 | `App/SSH/` | SSH session (Citadel), host-key check, `cocode-run` client |
 | `App/Tasks/` | Task list, live transcript, approvals |
 | `App/Claude/` | Messages API client and stream parser |
-| `server/` | `cocode-run`, `cocode-approve`, `install.sh` (Python 3 standard library) |
+| `server/` | `cocode-run`, `cocode-approve`, `cocode-sudo`, `install.sh` (Python 3 standard library) |
 | `mac/` | Mac Chrome bridge |
 
 ## License

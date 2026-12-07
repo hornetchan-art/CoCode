@@ -125,7 +125,10 @@ actor SSHSession {
         let lower = raw.lowercased()
         var hint: String
         if error is SSHClientError || lower.contains("allauthenticationoptionsfailed") || lower.contains("invaliduserauthsignature") {
-            hint = server.auth == .key
+            hint = server.auth == .imported
+                ? L.t("服务器拒绝登录。检查用户名，以及导入的私钥对应的公钥是否在该用户的 ~/.ssh/authorized_keys 里。",
+                      "The server refused the login. Check the user name, and that the imported key's public half is in that user's ~/.ssh/authorized_keys.")
+                : server.auth == .key
                 ? L.t("服务器拒绝登录。检查用户名对不对，以及“设置”里这台手机的公钥有没有加到该用户的 ~/.ssh/authorized_keys（文件权限要是 600，~/.ssh 是 700）。",
                       "The server refused the login. Check the user name, and that this phone's public key from Settings is in that user's ~/.ssh/authorized_keys (mode 600, ~/.ssh mode 700).")
                 : L.t("服务器拒绝登录：用户名或密码不对，或者服务器关闭了密码登录（PasswordAuthentication no）。",
@@ -181,6 +184,12 @@ actor SSHSession {
         case .password:
             guard let password = Keychain.string(for: server.passwordAccount) else { throw SSHError.noPassword }
             auth = .passwordBased(username: server.user, password: password)
+        case .imported:
+            do {
+                auth = ImportedKey.auth(username: server.user, key: try ImportedKey.load(for: server.id))
+            } catch {
+                throw SSHError.remote(error.localizedDescription)
+            }
         }
         let expected = pinnedHostKey
         let validator = HostKeyCheck(expected: expected)

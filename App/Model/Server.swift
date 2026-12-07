@@ -7,6 +7,8 @@ struct Server: Codable, Identifiable, Hashable {
         case key
         /// Password, stored in the Keychain.
         case password
+        /// A private key file the user imported (.pem, id_ed25519), stored in the Keychain.
+        case imported
     }
 
     var id = UUID()

@@ -45,6 +45,9 @@ targets:
         buildPhase: resources
       - path: server/cocode-approve
         buildPhase: resources
+      # Installed as root by Set up, so the regular user's sudo asks the phone first.
+      - path: server/cocode-sudo
+        buildPhase: resources
     dependencies:
       - package: Citadel
       - package: swift-nio-ssh

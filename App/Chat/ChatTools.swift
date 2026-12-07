@@ -160,7 +160,9 @@ struct ChatTools {
                     return (.string("Started background job \(job.id) (process group \(job.pid)). Check it with vps_job_output; "
                                     + "stop it with vps_run_command: kill -- -\(job.pid)"), false)
                 }
-                let (code, output) = try await tasks.shell(command, timeoutSeconds: timeout, on: target.server)
+                let (code, output) = try await watchingSudo(on: target.server) {
+                    try await tasks.shell(command, timeoutSeconds: timeout, on: target.server)
+                }
                 var text = output
                 if text.count > 12000 {
                     text = String(text.prefix(4000)) + "\n…[\(text.count - 10000) characters cut]…\n" + String(text.suffix(6000))
@@ -171,7 +173,9 @@ struct ChatTools {
             case "vps_job_output":
                 let id = input["job_id"]?.stringValue ?? ""
                 let tail = max(500, min(input["tail_bytes"]?.intValue ?? 8000, 60000))
-                let job = try await tasks.jobState(id: id, tailBytes: tail, on: try resolveServer(input).server)
+                let jobServer = try resolveServer(input).server
+                // A job waiting on sudo gets its question shown now.
+                let job = try await watchingSudo(on: jobServer) { try await tasks.jobState(id: id, tailBytes: tail, on: jobServer) }
                 let state = job.running ? "running" : job.exitCode.map { "finished, exit \($0)" } ?? "stopped (killed, or the server restarted)"
                 return (.string("\(id): \(state)\(job.pid.map { ", process group \($0)" } ?? "")\nOutput (end):\n\(job.log)"), false)
 
@@ -200,9 +204,11 @@ struct ChatTools {
                 if case let .number(n)? = input["wait_seconds"] { wait = n }
                 browser.activity = L.t("终端 \(target.label)", "Terminal on \(target.label)")
                 defer { browser.activity = nil }
-                let screen = try await tasks.terminal(name, text: text.isEmpty ? nil : text, keys: keys, secret: secret,
-                                                      waitSeconds: wait,
-                                                      historyLines: input["history_lines"]?.intValue ?? 0, on: target.server)
+                let screen = try await watchingSudo(on: target.server) {
+                    try await tasks.terminal(name, text: text.isEmpty ? nil : text, keys: keys, secret: secret,
+                                             waitSeconds: wait,
+                                             historyLines: input["history_lines"]?.intValue ?? 0, on: target.server)
+                }
                 var shownScreen = screen.screen
                 if shownScreen.count > 16000 { shownScreen = "…\n" + String(shownScreen.suffix(16000)) }
                 let head = "Terminal \(name) on \(target.label)\(screen.created ? " (new session)" : "") · running: \(screen.command) · cwd: \(screen.path)"
@@ -330,6 +336,55 @@ struct ChatTools {
 
     /// The server a vps_* call names (default: the current one), how to show it, and a
     /// suffix that keeps "allow for this chat" separate per server.
+    /// Runs `body` while answering sudo requests from the chat's commands on `server`
+    /// (cocode-sudo queues them in ~/.cocode/sudo). Each one asks the user; there is no
+    /// "allow for this chat". A last check after `body` catches a sudo that started at the
+    /// end (a terminal command, say), and waits for the user's answer before returning.
+    private func watchingSudo<T>(on server: Server?, _ body: () async throws -> T) async throws -> T {
+        let watcher = Task { @MainActor in
+            var handled: Set<String> = []
+            while !Task.isCancelled {
+                handled.formUnion(await answerSudoRequests(on: server, skipping: handled))
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            return handled
+        }
+        let result: T
+        do {
+            result = try await body()
+        } catch {
+            watcher.cancel()
+            throw error
+        }
+        watcher.cancel()
+        let handled = await watcher.value
+        _ = await answerSudoRequests(on: server, skipping: handled)
+        return result
+    }
+
+    /// Returns the ids it answered.
+    private func answerSudoRequests(on server: Server?, skipping handled: Set<String>) async -> Set<String> {
+        guard let requests = try? await tasks.pendingChatSudo(on: server) else { return [] }
+        var answered: Set<String> = []
+        let label = (server ?? tasks.currentServer).map { "\($0.user)@\($0.host)" } ?? "VPS"
+        for request in requests where !handled.contains(request.id) {
+            // cocode-sudo gives up after 10 minutes; older ones are left over from a killed command.
+            if let time = request.time, Date().timeIntervalSince1970 - time > 600 { continue }
+            answered.insert(request.id)
+            guard let sudo = SudoApproval.parse(request) else {
+                try? await tasks.answerChatSudo(request, allow: false, message: "The phone couldn't read this sudo request.", on: server)
+                continue
+            }
+            let allowed = await ask(ApprovalPrompt(
+                title: L.t("在 \(label) 上用 sudo 运行", "Run with sudo on \(label)"),
+                detail: "# " + sudo.commandLine + "\n\n" + L.t("身份 \(sudo.user) · 目录 \(sudo.cwd)", "As \(sudo.user) · in \(sudo.cwd)"),
+                warning: L.t("这条命令会以 \(sudo.user) 身份执行。", "This runs as \(sudo.user).")))
+            // On failure the command's own output says why sudo didn't run.
+            try? await tasks.answerChatSudo(request, allow: allowed, message: allowed ? nil : "The user declined this sudo command.", on: server)
+        }
+        return answered
+    }
+
     private func resolveServer(_ input: JSONValue) throws -> (server: Server?, label: String, key: String) {
         let server = try tasks.server(named: input["server"]?.stringValue)
         let label = server.map { "\($0.user)@\($0.host)" } ?? "VPS"
