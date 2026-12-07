@@ -338,12 +338,22 @@ def cmd_start(arg):
     open(os.path.join(directory, "events.jsonl"), "a").close()
     meta = {
         "id": req["id"], "cwd": cwd, "mode": mode, "browser": browser,
-        "model": req.get("model") or None, "effort": effort,
+        "model": clean_model(req.get("model")), "effort": effort,
         "title": (prompt.splitlines() or [os.path.basename(attachments[0])])[0][:120],
         "created": time.time(), "sessionId": None, "costUsd": 0.0,
     }
     launch(directory, meta, prompt, attachments)
     out({"ok": True, "status": "running"})
+
+
+def clean_model(value):
+    """A model name for --model, or None for the server default."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if len(value) > 120 or value.startswith("-") or not all(c.isalnum() or c in "-_./:[]@" for c in value):
+        fail("bad model")
+    return value
 
 
 def cmd_follow(arg):
@@ -367,6 +377,8 @@ def cmd_follow(arg):
         meta["mode"] = req["mode"]
     if "effort" in req:
         meta["effort"] = req["effort"] if req["effort"] in EFFORTS else None
+    if "model" in req:
+        meta["model"] = clean_model(req["model"])
     launch(directory, meta, prompt, attachments)
     out({"ok": True, "status": "running"})
 
@@ -538,6 +550,13 @@ def cmd_supervise(task_id):
             state["interrupted"] = True
             note("info", "Interrupted from the phone.")
             control({"subtype": "interrupt"})
+        elif kind == "model":
+            # None goes back to the server default (ANTHROPIC_MODEL).
+            control({"subtype": "set_model", "model": message.get("model") or "default"})
+            m = read_json(meta_path, meta)
+            m["model"] = message.get("model")
+            write_json(meta_path, m)
+            note("info", "Model: %s" % (message.get("model") or "server default"))
         elif kind == "mode" and message.get("mode") in MODES:
             control({"subtype": "set_permission_mode", "mode": MODES[message["mode"]]})
             m = read_json(meta_path, meta)
@@ -637,10 +656,11 @@ def cmd_send(arg):
         fail("no such task")
     nonce = safe_id(req.get("nonce") or os.urandom(8).hex())
     kind = req.get("kind")
-    if kind not in ("message", "interrupt", "mode"):
+    if kind not in ("message", "interrupt", "mode", "model"):
         fail("bad kind")
     if kind == "mode" and req.get("mode") not in MODES:
         fail("bad mode")
+    model = clean_model(req.get("model")) if kind == "model" else None
     inbox = Inbox(directory)
     name = "%d-%s.json" % (int(time.time() * 1000), nonce)
     lock = inbox.lock()
@@ -652,7 +672,7 @@ def cmd_send(arg):
         meta = read_json(meta_path, {})
         if current_status(meta) not in ("running", "waiting") or meta.get("closing"):
             fail("not running")
-        message = {"kind": kind, "text": req.get("text") or "", "mode": req.get("mode"),
+        message = {"kind": kind, "text": req.get("text") or "", "mode": req.get("mode"), "model": model,
                    "attachments": clean_attachments(req.get("attachments"))}
         write_json(os.path.join(inbox.folder, name), message)
     finally:
@@ -700,6 +720,7 @@ def summary(meta, directory):
         "browser": meta.get("browser"), "status": status, "created": meta.get("created"),
         "updated": meta.get("updated"), "sessionId": meta.get("sessionId"), "costUsd": meta.get("costUsd"),
         "exitCode": meta.get("exitCode"), "approvals": approvals, "effort": meta.get("effort"),
+        "model": meta.get("model"),
         # Whether `send` can still reach the running claude.
         "accepting": status in ("running", "waiting") and not meta.get("closing"),
     }

@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 struct TaskDetailView: View {
     @StateObject private var watcher: TaskWatcher
     @EnvironmentObject private var tasks: TaskCenter
+    @EnvironmentObject private var chat: ChatEngine
+    /// "" is the server default.
+    @State private var model = ""
     @State private var draft = ""
     @State private var mode: TaskMode = .ask
     @State private var effort: TaskEffort = .standard
@@ -108,7 +111,11 @@ struct TaskDetailView: View {
         }
         .onChange(of: watcher.summary?.id) { _, _ in
             effort = TaskEffort(rawValue: watcher.summary?.effort ?? "") ?? .standard
+            model = watcher.summary?.model ?? ""
         }
+        .task { if chat.models.isEmpty { await chat.loadModels() } }
+        // A model picked while it runs applies from its next step.
+        .onChange(of: model) { _, value in Task { await watcher.changeModel(value) } }
         .onChange(of: pickerItems) { _, items in
             Task {
                 for item in items {
@@ -236,6 +243,19 @@ struct TaskDetailView: View {
         return watcher.transcript.slashCommands.filter { typed.isEmpty || $0.lowercased().hasPrefix(typed) }.prefix(12).map { $0 }
     }
 
+    /// The endpoint's Claude models, plus the task's own if the list doesn't have it.
+    private var modelChoices: [String] {
+        var choices = ClaudeCodeModels.choices(chat.models.map(\.id))
+        if !model.isEmpty, !choices.contains(model) { choices.insert(model, at: 0) }
+        return choices
+    }
+
+    /// "kiro/claude-opus-5.5" -> "opus-5.5", to keep the pill short.
+    private static func shortModel(_ id: String) -> String {
+        let name = id.split(separator: "/").last.map(String.init) ?? id
+        return name.hasPrefix("claude-") ? String(name.dropFirst(7)) : name
+    }
+
     private var canSend: Bool {
         !watcher.sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
@@ -252,11 +272,18 @@ struct TaskDetailView: View {
                         .buttonStyle(PillButtonStyle(filled: mode == m))
                     }
                     Menu {
+                        Picker(L.t("模型", "Model"), selection: $model) {
+                            Text(L.t("服务器默认", "Server default")).tag("")
+                            ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
+                        }
+                        .pickerStyle(.menu)
                         Picker(L.t("思考强度", "Effort"), selection: $effort) {
                             ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }
                         }
+                        .pickerStyle(.menu)
                     } label: {
-                        Label(L.t("强度：", "Effort: ") + effort.title, systemImage: "brain").font(Theme.text(13, .medium))
+                        Label((model.isEmpty ? L.t("默认模型", "Default model") : Self.shortModel(model)) + " · " + effort.title,
+                              systemImage: "cpu").font(Theme.text(13, .medium))
                     }
                 }
             }
@@ -306,7 +333,7 @@ struct TaskDetailView: View {
                         let text = draft, files = attachments
                         draft = ""
                         attachments = []
-                        Task { await watcher.submit(text, attachments: files, mode: mode, effort: effort) }
+                        Task { await watcher.submit(text, attachments: files, mode: mode, effort: effort, model: model) }
                     } label: {
                         Image(systemName: watcher.sending ? "ellipsis.circle" : "arrow.up.circle.fill").font(.system(size: 30))
                     }

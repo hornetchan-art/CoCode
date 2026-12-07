@@ -235,11 +235,12 @@ final class TaskCenter: ObservableObject {
         return id
     }
 
-    func follow(id: String, prompt: String, mode: TaskMode, effort: TaskEffort = .standard,
+    /// `model` nil keeps the task's model; "" is the server default.
+    func follow(id: String, prompt: String, mode: TaskMode, effort: TaskEffort = .standard, model: String? = nil,
                 attachments: [TaskAttachment] = []) async throws {
         let runner = try currentRunner().1
         let paths = try await upload(attachments, with: runner)
-        try await runner.follow(id: id, prompt: prompt, mode: mode, effort: effort.value, attachments: paths)
+        try await runner.follow(id: id, prompt: prompt, mode: mode, effort: effort.value, model: model, attachments: paths)
     }
 
     /// A message for the running Claude Code. Throws SSHError.notRunning once the run is ending.
@@ -256,6 +257,11 @@ final class TaskCenter: ObservableObject {
 
     func setMode(id: String, mode: TaskMode) async throws {
         try await currentRunner().1.send(id: id, kind: .mode, mode: mode)
+    }
+
+    /// Switches a running task's model; "" is the server default.
+    func setModel(id: String, model: String) async throws {
+        try await currentRunner().1.send(id: id, kind: .model, model: model)
     }
 
     private func upload(_ attachments: [TaskAttachment], with runner: RemoteRunner) async throws -> [String] {

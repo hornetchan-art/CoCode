@@ -116,6 +116,19 @@ final class TaskWatcher: ObservableObject {
         await pollOnce()
     }
 
+    /// A model picked while it runs applies from its next step; otherwise from the next message.
+    func changeModel(_ model: String) async {
+        guard summary?.accepting == true, (summary?.model ?? "") != model else { return }
+        do {
+            try await center.setModel(id: id, model: model)
+        } catch SSHError.notRunning {
+            return
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await pollOnce()
+    }
+
     func answer(_ request: ApprovalRequest, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,
                 mode: TaskMode? = nil) async {
         approvals.removeAll { $0.id == request.id }
@@ -131,7 +144,8 @@ final class TaskWatcher: ObservableObject {
     /// While Claude Code runs, the message goes straight to it (it reads it at its next
     /// step); otherwise, or if the run is just ending, it continues the session as a new run.
     /// Mode and effort apply to a new run; a mode change also reaches a running one.
-    func submit(_ text: String, attachments: [TaskAttachment], mode: TaskMode, effort: TaskEffort) async {
+    /// `model` "" is the server default.
+    func submit(_ text: String, attachments: [TaskAttachment], mode: TaskMode, effort: TaskEffort, model: String) async {
         sending = true
         defer { sending = false }
         do {
@@ -139,6 +153,9 @@ final class TaskWatcher: ObservableObject {
                 do {
                     if let current = summary?.mode.flatMap(TaskMode.init(rawValue:)), current != mode {
                         try await center.setMode(id: id, mode: mode)
+                    }
+                    if (summary?.model ?? "") != model {
+                        try await center.setModel(id: id, model: model)
                     }
                     try await center.send(id: id, text: text, attachments: attachments)
                     await pollOnce()
@@ -151,7 +168,7 @@ final class TaskWatcher: ObservableObject {
                     }
                 }
             }
-            try await center.follow(id: id, prompt: text, mode: mode, effort: effort, attachments: attachments)
+            try await center.follow(id: id, prompt: text, mode: mode, effort: effort, model: model, attachments: attachments)
             await pollOnce()
         } catch {
             self.error = error.localizedDescription
