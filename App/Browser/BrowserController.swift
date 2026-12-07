@@ -212,7 +212,7 @@ struct WebViewHost: UIViewRepresentable {
     }
 
     private func attach(to container: UIView) {
-        let webView = controller.webView
+        let webView: WKWebView = controller.webView
         webView.removeFromSuperview()
         webView.frame = container.bounds
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
