@@ -182,15 +182,15 @@ enum ImportedKey {
 
     /// Reads SSH wire format: uint32 lengths and length-prefixed strings.
     private struct Reader {
-        private let data: Data
+        private let bytesStore: Data
         private var offset = 0
 
-        init(_ data: Data) { self.data = Data(data) }
+        init(_ data: Data) { bytesStore = Data(data) }
 
         mutating func bytes(_ count: Int) -> Data? {
-            guard count >= 0, offset + count <= data.count else { return nil }
+            guard count >= 0, offset + count <= bytesStore.count else { return nil }
             defer { offset += count }
-            return data.subdata(in: offset ..< offset + count)
+            return bytesStore.subdata(in: offset ..< offset + count)
         }
 
         mutating func uint32() -> UInt32? {
