@@ -110,8 +110,6 @@ struct ComposerBox: ViewModifier {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(shape.fill(Theme.deep))
             .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
     }
 }
 

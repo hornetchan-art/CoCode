@@ -7,22 +7,43 @@ import WebKit
 /// logins here are separate from Safari's (they persist in the app).
 @MainActor
 final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
-    /// Created on first use rather than at app launch.
-    private(set) lazy var webView: WKWebView = makeWebView()
+    private(set) var webView: WKWebView!
     @Published private(set) var url: URL?
     @Published private(set) var title = ""
     @Published private(set) var isLoading = false
     @Published private(set) var canGoBack = false
+    /// Incognito: a web view with its own non-persistent store. Cookies, logins and
+    /// site data from this mode are dropped when it's switched off.
+    @Published private(set) var isPrivate = false
+    /// Blocks requests to common ad and tracker domains. Challenge pages are never blocked.
+    @Published var blocksAds: Bool {
+        didSet {
+            UserDefaults.standard.set(blocksAds, forKey: Self.blockAdsKey)
+            syncAdRules()
+        }
+    }
+    /// True on a Cloudflare-style "verify you are human" page. The user completes it by hand.
+    @Published private(set) var needsHumanCheck = false
     /// What the assistant is doing right now, shown over the page.
     @Published var activity: String?
 
+    static let blockAdsKey = "browserBlocksAds"
     private var loadWaiters: [CheckedContinuation<Void, Never>] = []
     private let world = WKContentWorld.world(name: "CoCode")
+    private var adRules: WKContentRuleList?
+
+    override init() {
+        blocksAds = UserDefaults.standard.object(forKey: Self.blockAdsKey) as? Bool ?? true
+        super.init()
+        webView = makeWebView()
+        compileAdRules()
+    }
 
     private func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = isPrivate ? .nonPersistent() : .default()
         config.allowsInlineMediaPlayback = true
+        if blocksAds, let adRules { config.userContentController.add(adRules) }
         // A real initial size: snapshots and layout code misbehave with a zero frame.
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: config)
         view.navigationDelegate = self
@@ -31,6 +52,48 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
         view.isOpaque = false
         view.backgroundColor = UIColor(red: 0x1B / 255, green: 0x3B / 255, blue: 0x8F / 255, alpha: 1)
         return view
+    }
+
+    /// Switches incognito on or off. Switching swaps in a new web view, so the open page closes.
+    func setPrivate(_ on: Bool) {
+        guard on != isPrivate else { return }
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.removeFromSuperview()
+        isPrivate = on
+        webView = makeWebView()
+        resumeWaiters()
+        refreshState()
+    }
+
+    // MARK: - Ad blocking
+
+    private static let adDomains = [
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+        "taboola.com", "outbrain.com", "criteo.com", "adnxs.com", "adsrvr.org", "moatads.com",
+    ]
+
+    private func compileAdRules() {
+        let rules: [[String: Any]] = Self.adDomains.map { domain in
+            ["trigger": ["url-filter": "^https?://[^/]*" + NSRegularExpression.escapedPattern(for: domain)],
+             "action": ["type": "block"]]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: rules),
+              let json = String(data: data, encoding: .utf8) else { return }
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "CoCodeAds", encodedContentRuleList: json) { [weak self] list, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.adRules = list
+                self.syncAdRules()
+            }
+        }
+    }
+
+    private func syncAdRules() {
+        let controller = webView.configuration.userContentController
+        controller.removeAllContentRuleLists()
+        if blocksAds, let adRules { controller.add(adRules) }
     }
 
     // MARK: - Navigation
@@ -126,6 +189,8 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
         title = webView.title ?? ""
         isLoading = webView.isLoading
         canGoBack = webView.canGoBack
+        let host = webView.url?.host?.lowercased() ?? ""
+        needsHumanCheck = host == "challenges.cloudflare.com" || title.lowercased().hasPrefix("just a moment")
     }
 }
 

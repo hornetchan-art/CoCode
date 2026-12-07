@@ -23,6 +23,11 @@ struct BrowserView: View {
                 Button { browser.reload() } label: {
                     Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
                 }
+                Button { browser.setPrivate(!browser.isPrivate) } label: {
+                    Image(systemName: browser.isPrivate ? "eye.slash.fill" : "eye.slash")
+                }
+                .foregroundStyle(browser.isPrivate ? Theme.pink : Theme.ink)
+                .accessibilityLabel(browser.isPrivate ? L.t("退出无痕模式", "Leave incognito") : L.t("无痕模式", "Incognito"))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -32,6 +37,10 @@ struct BrowserView: View {
                 WebViewHost(controller: browser)
                 if browser.url == nil {
                     VStack(alignment: .leading, spacing: 10) {
+                        DotGlobe()
+                            .frame(width: 200, height: 200)
+                            .frame(maxWidth: .infinity)
+                            .padding(.bottom, 8)
                         Text(L.t("浏览器", "Browser")).font(Theme.display(34))
                         Text(L.t("你可以自己浏览，也可以在“对话”里让我操作这个页面。需要登录的网站，在这里登录一次就会记住。密码和支付信息请你自己填。",
                                  "Browse here yourself, or ask in Chat and I'll work on this page. Sign in to sites here once and they stay signed in. Type passwords and payment details yourself."))
@@ -39,6 +48,16 @@ struct BrowserView: View {
                     }
                     .padding(20)
                     .pageStyle()
+                }
+                if browser.needsHumanCheck {
+                    Text(L.t("这个页面要求人机验证，请你自己在页面里完成。", "This page needs a human check. Please complete it on the page yourself."))
+                        .font(Theme.text(13, .medium))
+                        .foregroundStyle(Theme.page)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(Capsule().fill(Theme.ink))
+                        .padding(.bottom, 12)
+                        .padding(.horizontal, 12)
+                        .multilineTextAlignment(.center)
                 }
                 if let activity = browser.activity {
                     HStack(spacing: 8) {
@@ -57,6 +76,7 @@ struct BrowserView: View {
                     .background(Theme.page)
             }
         }
+        .tabDock()
         .background(Theme.page.ignoresSafeArea())
         .onChange(of: browser.url) { _, url in
             if !editing { address = url?.absoluteString ?? "" }

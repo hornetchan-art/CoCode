@@ -6,6 +6,7 @@ struct SettingsView: View {
     @EnvironmentObject private var tasks: TaskCenter
     @EnvironmentObject private var chat: ChatEngine
     @EnvironmentObject private var shortcutBridge: ShortcutBridge
+    @EnvironmentObject private var browser: BrowserController
     @State private var newShortcut = ""
     @State private var newShortcutNote = ""
     @State private var githubToken = Keychain.string(for: GitHubClient.tokenAccount) ?? ""
@@ -148,6 +149,14 @@ struct SettingsView: View {
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
                     }
 
+                    section(L.t("浏览器广告", "Browser ads")) {
+                        Toggle(L.t("拦截广告和追踪", "Block ads and trackers"), isOn: $browser.blocksAds)
+                            .font(Theme.text(14.5)).tint(Theme.ink)
+                        Text(L.t("拦截常见广告和追踪网站的请求，页面本身不受影响。人机验证页面不会被拦。无痕模式在浏览器里的眼睛图标上打开，关掉后它的 Cookie 和登录都会丢弃。",
+                                 "Blocks requests to common ad and tracking sites; the pages themselves are unchanged. Human-check pages are never blocked. Incognito is the eye icon in the browser; leaving it discards its cookies and sign-ins."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                    }
+
                     section(L.t("服务器", "Servers")) {
                         ForEach(tasks.servers) { server in
                             Button { editing = server } label: {
@@ -220,6 +229,7 @@ struct SettingsView: View {
             }
             .pageStyle()
             .sheet(item: $editing) { server in ServerEditor(server: server) }
+            .tabDock()
         }
     }
 

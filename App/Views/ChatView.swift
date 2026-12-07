@@ -26,8 +26,8 @@ struct ChatView: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 8)
                 }
-                composer
             }
+            .tabDock { composer }
             .pageStyle()
             .navigationTitle(chat.current?.displayTitle ?? "CoCode")
             .navigationBarTitleDisplayMode(.inline)

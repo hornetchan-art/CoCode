@@ -30,22 +30,6 @@ struct CoCodeApp: App {
     }
 
     private static func styleBars() {
-        let tab = UITabBarAppearance()
-        tab.configureWithOpaqueBackground()
-        tab.backgroundColor = UIColor(Theme.deep)
-        // No line on top: the chat and task composers run straight into the tab bar.
-        tab.shadowColor = .clear
-        let item = UITabBarItemAppearance()
-        item.normal.iconColor = UIColor(Theme.haze)
-        item.normal.titleTextAttributes = [.foregroundColor: UIColor(Theme.haze)]
-        item.selected.iconColor = UIColor(Theme.ink)
-        item.selected.titleTextAttributes = [.foregroundColor: UIColor(Theme.ink)]
-        tab.stackedLayoutAppearance = item
-        tab.inlineLayoutAppearance = item
-        tab.compactInlineLayoutAppearance = item
-        UITabBar.appearance().standardAppearance = tab
-        UITabBar.appearance().scrollEdgeAppearance = tab
-
         let nav = UINavigationBarAppearance()
         nav.configureWithOpaqueBackground()
         nav.backgroundColor = UIColor(Theme.page)
@@ -67,21 +51,15 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        TabView(selection: $tab) {
-            ChatView(tab: $tab)
-                .tabItem { Label(L.t("对话", "Chat"), systemImage: "bubble.left.and.bubble.right") }
-                .tag(Tab.chat)
-            TasksView()
-                .tabItem { Label(L.t("任务", "Tasks"), systemImage: "terminal") }
-                .badge(tasks.waitingCount)
-                .tag(Tab.tasks)
-            BrowserView()
-                .tabItem { Label(L.t("浏览器", "Browser"), systemImage: "safari") }
-                .tag(Tab.browser)
-            SettingsView()
-                .tabItem { Label(L.t("设置", "Settings"), systemImage: "gearshape") }
-                .tag(Tab.settings)
+        // Every page stays alive, as with a TabView, so drafts and scroll positions survive a switch.
+        // Each page draws its own bottom dock (TabDock), which holds the tab row.
+        ZStack {
+            ChatView(tab: $tab).page(tab == .chat)
+            TasksView().page(tab == .tasks)
+            BrowserView().page(tab == .browser)
+            SettingsView().page(tab == .settings)
         }
+        .environment(\.tabSelection, $tab)
         .tint(Theme.ink)
         .foregroundStyle(Theme.ink)
         .preferredColorScheme(.dark)

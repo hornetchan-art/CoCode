@@ -37,6 +37,7 @@ struct TasksView: View {
             .navigationDestination(for: String.self) { id in TaskDetailView(id: id, center: tasks) }
             .sheet(isPresented: $showingNew) { NewTaskSheet() }
             .task { await tasks.refresh() }
+            .tabDock()
         }
     }
 
