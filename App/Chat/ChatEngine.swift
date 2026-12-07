@@ -189,6 +189,8 @@ final class ChatEngine: ObservableObject {
 
     private func prompted(_ prompt: ApprovalPrompt, in id: UUID) async -> String? {
         await withCheckedContinuation { continuation in
+            // Only one prompt shows at a time; a prompt it replaces counts as declined.
+            approvalContinuation?.resume(returning: nil)
             pendingApprovalChat = id
             pendingAlwaysKey = prompt.alwaysKey
             approvalContinuation = continuation

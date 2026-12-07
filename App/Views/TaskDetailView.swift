@@ -65,6 +65,7 @@ struct TaskDetailView: View {
                 // Opens at the newest message. Follows new ones (the last row changes), but not
                 // earlier ones loaded at the top.
                 .defaultScrollAnchor(.bottom)
+                .scrollDismissesKeyboard(.interactively)
                 .onChange(of: watcher.transcript.rows.last) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             }
             if !watcher.transcript.todos.isEmpty {
@@ -309,32 +310,12 @@ struct TaskDetailView: View {
         }
     }
 
-    /// The four modes side by side, sized to fit the box so none is cut off at the edge.
-    private var modeRow: some View {
-        HStack(spacing: 4) {
-            ForEach(TaskMode.allCases) { m in
-                Button {
-                    mode = m
-                    Task { await watcher.changeMode(m) }
-                } label: {
-                    Text(m.title)
-                        .font(Theme.text(12.5, .medium)).lineLimit(1).minimumScaleFactor(0.8)
-                        .foregroundStyle(mode == m ? Theme.page : Theme.ink)
-                        .frame(maxWidth: .infinity).padding(.vertical, 7)
-                        .background(Capsule().fill(mode == m ? Theme.ink : Color.clear))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(mode == m ? .isSelected : [])
-            }
-        }
-        .padding(3)
-        .overlay(Capsule().strokeBorder(Theme.faint, lineWidth: 1))
-    }
-
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            modeRow
+            ModePicker(mode: mode) { m in
+                mode = m
+                Task { await watcher.changeMode(m) }
+            }
             if active, effort.value != watcher.summary?.effort {
                 Text(L.t("思考强度从下一轮开始生效。", "Effort applies from the next run."))
                     .font(Theme.text(11.5)).foregroundStyle(Theme.haze)
@@ -366,6 +347,7 @@ struct TaskDetailView: View {
                 PhotosPicker(selection: $pickerItems, maxSelectionCount: 4, matching: .images) {
                     Image(systemName: "photo.on.rectangle").font(.system(size: 18)).frame(width: 28, height: 38)
                 }
+                .accessibilityLabel(L.t("添加照片", "Add photos"))
                 TextField(active ? L.t("插话，它下一步就会看到；/ 看命令", "Add a message; it sees it at its next step. / for commands")
                                  : L.t("接着说（同一个会话）；/ 看命令", "Follow up (same session). / for commands"),
                           text: $draft, axis: .vertical)
@@ -386,6 +368,7 @@ struct TaskDetailView: View {
                         Image(systemName: watcher.sending ? "ellipsis.circle" : "arrow.up.circle.fill").font(.system(size: 30))
                     }
                     .disabled(!canSend)
+                    .accessibilityLabel(L.t("发送", "Send"))
                 }
             }
         }
@@ -441,20 +424,33 @@ private struct TodoStrip: View {
             }
             .buttonStyle(.plain)
             if expanded {
-                ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: todo.status == "completed" ? "checkmark.circle.fill" : (todo.status == "in_progress" ? "circle.dotted" : "circle"))
-                            .foregroundStyle(todo.status == "in_progress" ? Theme.yellow : Theme.ink)
-                        Text(todo.content).font(Theme.text(13))
-                            .strikethrough(todo.status == "completed")
-                            .foregroundStyle(todo.status == "completed" ? Theme.haze : Theme.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                // Up to 180pt it's a plain list; past that it scrolls, so a long list never
+                // pushes the approval buttons under the dock.
+                ViewThatFits(in: .vertical) {
+                    todoList
+                    ScrollView { todoList }
                 }
+                .frame(maxHeight: 180)
             }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 10).fill(Theme.wash))
+    }
+
+    private var todoList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: todo.status == "completed" ? "checkmark.circle.fill" : (todo.status == "in_progress" ? "circle.dotted" : "circle"))
+                        .foregroundStyle(todo.status == "in_progress" ? Theme.yellow : Theme.ink)
+                    Text(todo.content).font(Theme.text(13))
+                        .strikethrough(todo.status == "completed")
+                        .foregroundStyle(todo.status == "completed" ? Theme.haze : Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

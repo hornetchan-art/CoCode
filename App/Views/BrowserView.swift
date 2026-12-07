@@ -12,6 +12,7 @@ struct BrowserView: View {
             HStack(spacing: 8) {
                 Button { browser.goBack() } label: { Image(systemName: "chevron.left") }
                     .disabled(!browser.canGoBack)
+                    .accessibilityLabel(L.t("后退", "Back"))
                 TextField(L.t("网址或搜索", "URL or search"), text: $address)
                     .keyboardType(.webSearch)
                     .textInputAutocapitalization(.never)
@@ -20,9 +21,10 @@ struct BrowserView: View {
                     .focused($editing)
                     .onSubmit { browser.open(address) }
                     .fieldStyle()
-                Button { browser.reload() } label: {
+                Button { browser.isLoading ? browser.stopLoading() : browser.reload() } label: {
                     Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
                 }
+                .accessibilityLabel(browser.isLoading ? L.t("停止", "Stop") : L.t("重新加载", "Reload"))
                 Button { browser.setPrivate(!browser.isPrivate) } label: {
                     Image(systemName: browser.isPrivate ? "eye.slash.fill" : "eye.slash")
                 }
@@ -49,26 +51,28 @@ struct BrowserView: View {
                     .padding(20)
                     .pageStyle()
                 }
-                if browser.needsHumanCheck {
-                    Text(L.t("这个页面要求人机验证，请你自己在页面里完成。", "This page needs a human check. Please complete it on the page yourself."))
-                        .font(Theme.text(13, .medium))
+                // Stacked, so the human-check notice isn't covered by the assistant's activity.
+                VStack(spacing: 8) {
+                    if browser.needsHumanCheck {
+                        Text(L.t("这个页面要求人机验证，请你自己在页面里完成。", "This page needs a human check. Please complete it on the page yourself."))
+                            .font(Theme.text(13, .medium))
+                            .foregroundStyle(Theme.page)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(Capsule().fill(Theme.ink))
+                            .padding(.horizontal, 12)
+                            .multilineTextAlignment(.center)
+                    }
+                    if let activity = browser.activity {
+                        HStack(spacing: 8) {
+                            StatusDot(busy: true)
+                            Text(activity).font(Theme.text(13, .medium)).lineLimit(1)
+                        }
                         .foregroundStyle(Theme.page)
                         .padding(.horizontal, 14).padding(.vertical, 8)
                         .background(Capsule().fill(Theme.ink))
-                        .padding(.bottom, 12)
-                        .padding(.horizontal, 12)
-                        .multilineTextAlignment(.center)
-                }
-                if let activity = browser.activity {
-                    HStack(spacing: 8) {
-                        StatusDot(busy: true)
-                        Text(activity).font(Theme.text(13, .medium)).lineLimit(1)
                     }
-                    .foregroundStyle(Theme.page)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Capsule().fill(Theme.ink))
-                    .padding(.bottom, 12)
                 }
+                .padding(.bottom, 12)
             }
             if let prompt = chat.pendingApproval {
                 ApprovalCard(prompt: prompt, onAnswer: { chat.answer($0, secret: $1) })

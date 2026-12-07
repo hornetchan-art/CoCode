@@ -199,6 +199,7 @@ struct ChatView: View {
                 PhotosPicker(selection: $pickerItems, maxSelectionCount: 4, matching: .images) {
                     Image(systemName: "photo.on.rectangle").font(.system(size: 18)).frame(width: 28, height: 38)
                 }
+                .accessibilityLabel(L.t("添加照片", "Add photos"))
                 .onChange(of: pickerItems) { _, items in
                     Task {
                         for item in items {
@@ -217,6 +218,7 @@ struct ChatView: View {
                     Button { chat.cancel() } label: {
                         Image(systemName: "stop.circle.fill").font(.system(size: 30))
                     }
+                    .accessibilityLabel(L.t("停止", "Stop"))
                 } else {
                     Button {
                         chat.send(draft, images: images, files: files)
@@ -227,6 +229,7 @@ struct ChatView: View {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 30))
                     }
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty && files.isEmpty)
+                    .accessibilityLabel(L.t("发送", "Send"))
                 }
             }
         }

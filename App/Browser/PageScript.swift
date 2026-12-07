@@ -14,8 +14,11 @@ enum PageScript {
       const s = getComputedStyle(el);
       return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0.05;
     };
+    // A typed value is never a label: it would leak passwords into the page summary.
+    // Only buttons (<input type=submit> and the like) are labelled by their value.
+    C.buttonValue = (el) => el.tagName === 'INPUT' && /^(submit|button|reset)$/i.test(el.type) ? el.value : '';
     C.label = (el) => {
-      const t = (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder ||
+      const t = (el.getAttribute('aria-label') || el.innerText || C.buttonValue(el) || el.placeholder ||
                  el.getAttribute('title') || el.getAttribute('alt') || el.name || '').replace(/\s+/g, ' ').trim();
       if (!t && el.id) {
         const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');

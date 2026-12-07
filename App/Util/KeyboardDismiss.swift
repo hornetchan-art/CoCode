@@ -28,7 +28,7 @@ final class KeyboardDismiss: NSObject, UIGestureRecognizerDelegate {
     func gestureRecognizer(_: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         var view = touch.view
         while let current = view {
-            if current is UITextField || current is UITextView || current is WKWebView { return false }
+            if current is UITextField || (current as? UITextView)?.isEditable == true || current is WKWebView { return false }
             view = current.superview
         }
         return true

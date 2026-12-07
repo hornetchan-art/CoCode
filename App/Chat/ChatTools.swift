@@ -353,7 +353,10 @@ struct ChatTools {
         do {
             result = try await body()
         } catch {
+            // Wait for a sudo prompt that's already showing, so it isn't left open
+            // when the next approval replaces it.
             watcher.cancel()
+            _ = await watcher.value
             throw error
         }
         watcher.cancel()

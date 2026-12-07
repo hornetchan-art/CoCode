@@ -133,6 +133,7 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
 
     func goBack() { if webView.canGoBack { webView.goBack() } }
     func reload() { webView.reload() }
+    func stopLoading() { webView.stopLoading() }
 
     /// Waits until the page stops loading, or `timeout` seconds pass.
     func settle(timeout: Double = 8) async {

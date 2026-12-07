@@ -9,9 +9,17 @@ enum Persistence {
         return url
     }()
 
+    /// Nil when the file is missing. A file that exists but can't be read or decoded is moved
+    /// aside (name.unreadable-<time>) so the next save doesn't overwrite it with an empty list.
     static func load<T: Decodable>(_ type: T.Type, from name: String) -> T? {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+        let url = folder.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        if let data = try? Data(contentsOf: url), let value = try? JSONDecoder().decode(type, from: data) {
+            return value
+        }
+        let aside = folder.appendingPathComponent("\(name).unreadable-\(Int(Date().timeIntervalSince1970))")
+        try? FileManager.default.moveItem(at: url, to: aside)
+        return nil
     }
 
     static func save<T: Encodable>(_ value: T, to name: String) {

@@ -101,7 +101,8 @@ struct GitHubClient {
     func readFile(repo: String, path: String, ref: String?) async throws -> String {
         let r = try Self.repo(repo)
         let json = try await call("GET", "/repos/\(r)/contents/\(Self.path(path))\(Self.query(ref))")
-        guard let encoded = json["content"]?.stringValue,
+        // Files over 1 MB come back with encoding "none" and empty content, which would read as an empty file.
+        guard json["encoding"]?.stringValue == "base64", let encoded = json["content"]?.stringValue,
               let data = Data(base64Encoded: encoded.replacingOccurrences(of: "\n", with: ""))
         else { throw Failure(message: "\(path) is a folder or too large for the contents API") }
         var text = String(decoding: data, as: UTF8.self)

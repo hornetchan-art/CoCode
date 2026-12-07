@@ -191,7 +191,7 @@ struct NewTaskSheet: View {
                         }
                     }
                     section(L.t("权限", "Permissions")) {
-                        HStack { ForEach(TaskMode.allCases) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) } }
+                        ModePicker(mode: mode) { mode = $0 }
                         Text(mode.hint).font(Theme.text(12.5)).foregroundStyle(mode == .auto ? Theme.orange : Theme.haze)
                     }
                     section(L.t("模型", "Model")) {
@@ -368,5 +368,30 @@ struct NewTaskSheet: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+}
+
+/// The four task modes side by side, sized to fit their row so none wraps or is cut off.
+struct ModePicker: View {
+    let mode: TaskMode
+    let onPick: (TaskMode) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(TaskMode.allCases) { m in
+                Button { onPick(m) } label: {
+                    Text(m.title)
+                        .font(Theme.text(12.5, .medium)).lineLimit(1).minimumScaleFactor(0.75)
+                        .foregroundStyle(mode == m ? Theme.page : Theme.ink)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                        .background(Capsule().fill(mode == m ? Theme.ink : Color.clear))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(mode == m ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .overlay(Capsule().strokeBorder(Theme.faint, lineWidth: 1))
     }
 }
