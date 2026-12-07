@@ -207,18 +207,25 @@ actor SSHSession {
         var stdout = ByteBuffer()
         var stderr = ByteBuffer()
         var exitCode = 0
+        var finished = false
         do {
             try await client.withExec(command) { inbound, outbound in
                 try await outbound.write(ByteBuffer(string: input))
-                for try await chunk in inbound {
-                    switch chunk {
-                    case var .stdout(buffer): stdout.writeBuffer(&buffer)
-                    case var .stderr(buffer): stderr.writeBuffer(&buffer)
+                do {
+                    for try await chunk in inbound {
+                        switch chunk {
+                        case var .stdout(buffer): stdout.writeBuffer(&buffer)
+                        case var .stderr(buffer): stderr.writeBuffer(&buffer)
+                        }
                     }
+                } catch let failed as SSHClient.CommandFailed {
+                    exitCode = failed.exitCode
                 }
+                finished = true
             }
-        } catch let failed as SSHClient.CommandFailed {
-            exitCode = failed.exitCode
+        } catch ChannelError.alreadyClosed where finished {
+            // withExec closes the channel after the command ends; the server usually
+            // closed it first. The output is complete, so this isn't a failure.
         }
         return CommandOutput(stdout: String(buffer: stdout), stderr: String(buffer: stderr), exitCode: exitCode)
     }

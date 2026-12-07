@@ -16,6 +16,8 @@ final class TaskCenter: ObservableObject {
     @Published var lastError: String?
 
     private var sessions: [UUID: SSHSession] = [:]
+    /// Servers whose CoCode scripts were checked (and updated if old) this launch.
+    private var scriptsCurrent: Set<UUID> = []
 
     init() {
         servers = Persistence.load([Server].self, from: "servers.json") ?? []
@@ -105,6 +107,16 @@ final class TaskCenter: ObservableObject {
         let runner = runner(for: server)
         defer { Task { await recordHostKey(for: server) } }
         return try await runner.check()
+    }
+
+    /// Updates the server's CoCode scripts from GitHub when they're older than this app
+    /// needs. Checked once per server per launch, so it costs one quick command.
+    private func ensureScripts(_ server: Server, _ runner: RemoteRunner) async throws {
+        guard !scriptsCurrent.contains(server.id) else { return }
+        if try await runner.check().version < RemoteRunner.requiredVersion {
+            try await runner.updateScripts()
+        }
+        scriptsCurrent.insert(server.id)
     }
 
     func ping(_ server: Server) async throws {
@@ -197,6 +209,7 @@ final class TaskCenter: ObservableObject {
         refreshing = true
         defer { refreshing = false }
         do {
+            try await ensureScripts(server, runner)
             tasks = try await runner.list()
             lastError = nil
             await recordHostKey(for: server)
@@ -209,6 +222,7 @@ final class TaskCenter: ObservableObject {
     func start(folder: String, prompt: String, mode: TaskMode, browser: TaskBrowser, model: String? = nil,
                effort: TaskEffort = .standard, attachments: [TaskAttachment] = []) async throws -> String {
         let (server, runner) = try currentRunner()
+        try await ensureScripts(server, runner)
         let id = Self.newID()
         let paths = try await upload(attachments, with: runner)
         try await runner.start(id: id, cwd: folder, prompt: prompt, mode: mode, browser: browser, model: model,
@@ -221,11 +235,12 @@ final class TaskCenter: ObservableObject {
         return id
     }
 
-    func follow(id: String, prompt: String, mode: TaskMode, effort: TaskEffort = .standard,
+    /// `model` nil keeps the task's model; "" is the server default.
+    func follow(id: String, prompt: String, mode: TaskMode, effort: TaskEffort = .standard, model: String? = nil,
                 attachments: [TaskAttachment] = []) async throws {
         let runner = try currentRunner().1
         let paths = try await upload(attachments, with: runner)
-        try await runner.follow(id: id, prompt: prompt, mode: mode, effort: effort.value, attachments: paths)
+        try await runner.follow(id: id, prompt: prompt, mode: mode, effort: effort.value, model: model, attachments: paths)
     }
 
     /// A message for the running Claude Code. Throws SSHError.notRunning once the run is ending.
@@ -244,6 +259,11 @@ final class TaskCenter: ObservableObject {
         try await currentRunner().1.send(id: id, kind: .mode, mode: mode)
     }
 
+    /// Switches a running task's model; "" is the server default.
+    func setModel(id: String, model: String) async throws {
+        try await currentRunner().1.send(id: id, kind: .model, model: model)
+    }
+
     private func upload(_ attachments: [TaskAttachment], with runner: RemoteRunner) async throws -> [String] {
         var paths: [String] = []
         for attachment in attachments {
@@ -254,6 +274,10 @@ final class TaskCenter: ObservableObject {
 
     func poll(id: String, offset: Int) async throws -> PollResult {
         try await currentRunner().1.poll(id: id, offset: offset)
+    }
+
+    func earlierEvents(id: String, from: Int, end: Int) async throws -> RemoteRunner.EarlierEvents {
+        try await currentRunner().1.earlierEvents(id: id, from: from, end: end)
     }
 
     func answer(id: String, request: String, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,
@@ -277,7 +301,9 @@ final class TaskCenter: ObservableObject {
     }
 
     func clone(repo: String) async throws -> RemoteRunner.CloneResult {
-        try await currentRunner().1.clone(repo: repo, token: GitHubClient()?.token)
+        let (server, runner) = try currentRunner()
+        try await ensureScripts(server, runner)
+        return try await runner.clone(repo: repo, token: GitHubClient()?.token)
     }
 
     func file(id: String, name: String) async throws -> Data {

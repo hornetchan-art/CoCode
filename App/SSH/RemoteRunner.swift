@@ -207,13 +207,31 @@ struct RemoteRunner {
         }
     }
 
-    /// cocode-run version this app needs (server/cocode-run VERSION).
-    static let requiredVersion = 5
+    /// cocode-run version this app needs and ships (server/cocode-run VERSION).
+    static let requiredVersion = 6
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
-    /// Replaces ~/.cocode/bin's scripts with the current ones from GitHub. Fast; leaves
-    /// Claude Code, settings and tasks alone.
+    static let scriptNames = ["cocode-run", "cocode-approve"]
+
+    /// Replaces ~/.cocode/bin's scripts with the ones bundled in the app, so the server
+    /// always matches this build. Fast; leaves Claude Code, settings and tasks alone.
     func updateScripts() async throws {
+        let bundled = Self.scriptNames.compactMap { name in
+            Bundle.main.url(forResource: name, withExtension: nil).flatMap { try? Data(contentsOf: $0) }.map { (name, $0) }
+        }
+        guard bundled.count == Self.scriptNames.count else { return try await downloadScripts() }
+        for (name, data) in bundled {
+            try await writeFile("~/.cocode/bin/\(name).tmp", data: data)
+        }
+        let install = Self.scriptNames.map { "chmod 755 ~/.cocode/bin/\($0).tmp && mv ~/.cocode/bin/\($0).tmp ~/.cocode/bin/\($0)" }
+        let output = try await session.run(install.joined(separator: " && ") + " && echo scripts-updated")
+        guard output.stdout.contains("scripts-updated") else {
+            throw SSHError.remote(L.t("更新 CoCode 脚本失败：", "Couldn't update CoCode's scripts: ") + (output.stderr + output.stdout).prefix(400))
+        }
+    }
+
+    /// The same from GitHub, for a build without the scripts bundled.
+    private func downloadScripts() async throws {
         let fetch = { (name: String) in
             "{ command -v curl >/dev/null && curl -fsSL --retry 2 \(Self.rawBase)\(name) || wget -qO- \(Self.rawBase)\(name); } > ~/.cocode/bin/\(name).tmp && mv ~/.cocode/bin/\(name).tmp ~/.cocode/bin/\(name) && chmod 755 ~/.cocode/bin/\(name)"
         }
@@ -248,24 +266,29 @@ struct RemoteRunner {
         ])
     }
 
-    func follow(id: String, prompt: String, mode: TaskMode, effort: String?, attachments: [String]) async throws {
+    /// `model` nil keeps the task's model; "" means the server default.
+    func follow(id: String, prompt: String, mode: TaskMode, effort: String?, model: String?, attachments: [String]) async throws {
         // The nonce lets the server ignore a retry of the same request.
-        let _: OK = try await call("follow", payload: ["id": .string(id), "prompt": .string(prompt), "mode": .string(mode.rawValue),
-                                                       "effort": effort.map(JSONValue.string) ?? .null,
-                                                       "attachments": .array(attachments.map(JSONValue.string)),
-                                                       "nonce": .string(UUID().uuidString)])
+        var payload: [String: JSONValue] = ["id": .string(id), "prompt": .string(prompt), "mode": .string(mode.rawValue),
+                                            "effort": effort.map(JSONValue.string) ?? .null,
+                                            "attachments": .array(attachments.map(JSONValue.string)),
+                                            "nonce": .string(UUID().uuidString)]
+        if let model { payload["model"] = .string(model) }
+        let _: OK = try await call("follow", payload: payload)
     }
 
-    enum SendKind: String { case message, interrupt, mode }
+    enum SendKind: String { case message, interrupt, mode, model }
 
     /// To the running Claude Code: a message (it reads it at the next step), an interrupt,
     /// or a new permission mode. Throws `notRunning` once the run is ending.
-    func send(id: String, kind: SendKind, text: String = "", attachments: [String] = [], mode: TaskMode? = nil) async throws {
+    func send(id: String, kind: SendKind, text: String = "", attachments: [String] = [], mode: TaskMode? = nil,
+              model: String? = nil) async throws {
         do {
             let _: OK = try await call("send", payload: [
                 "id": .string(id), "kind": .string(kind.rawValue), "text": .string(text),
                 "attachments": .array(attachments.map(JSONValue.string)),
-                "mode": mode.map { .string($0.rawValue) } ?? .null, "nonce": .string(UUID().uuidString.replacingOccurrences(of: "-", with: "")),
+                "mode": mode.map { .string($0.rawValue) } ?? .null, "model": model.map(JSONValue.string) ?? .null,
+                "nonce": .string(UUID().uuidString.replacingOccurrences(of: "-", with: "")),
             ])
         } catch SSHError.remote(let message) where message == "not running" {
             throw SSHError.notRunning
@@ -281,8 +304,19 @@ struct RemoteRunner {
         return path
     }
 
+    /// A negative offset -N asks for the last N bytes (cocode-run 6+; older ones start at 0).
     func poll(id: String, offset: Int) async throws -> PollResult {
         try await call("poll", Self.id(id), String(offset))
+    }
+
+    struct EarlierEvents: Decodable {
+        var start: Int
+        var events: String
+    }
+
+    /// Whole event lines from about `from` up to `end`, for scrolling back.
+    func earlierEvents(id: String, from: Int, end: Int) async throws -> EarlierEvents {
+        try await call("poll", Self.id(id), String(from), String(end))
     }
 
     /// updatedInput carries AskUserQuestion's answers; mode is how freely Claude Code

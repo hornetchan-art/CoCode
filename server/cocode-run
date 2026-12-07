@@ -45,7 +45,7 @@ import sys
 import time
 
 # Bump when the app depends on a change here; the app updates older copies.
-VERSION = 5
+VERSION = 6
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")
@@ -338,12 +338,22 @@ def cmd_start(arg):
     open(os.path.join(directory, "events.jsonl"), "a").close()
     meta = {
         "id": req["id"], "cwd": cwd, "mode": mode, "browser": browser,
-        "model": req.get("model") or None, "effort": effort,
+        "model": clean_model(req.get("model")), "effort": effort,
         "title": (prompt.splitlines() or [os.path.basename(attachments[0])])[0][:120],
         "created": time.time(), "sessionId": None, "costUsd": 0.0,
     }
     launch(directory, meta, prompt, attachments)
     out({"ok": True, "status": "running"})
+
+
+def clean_model(value):
+    """A model name for --model, or None for the server default."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if len(value) > 120 or value.startswith("-") or not all(c.isalnum() or c in "-_./:[]@" for c in value):
+        fail("bad model")
+    return value
 
 
 def cmd_follow(arg):
@@ -367,6 +377,8 @@ def cmd_follow(arg):
         meta["mode"] = req["mode"]
     if "effort" in req:
         meta["effort"] = req["effort"] if req["effort"] in EFFORTS else None
+    if "model" in req:
+        meta["model"] = clean_model(req["model"])
     launch(directory, meta, prompt, attachments)
     out({"ok": True, "status": "running"})
 
@@ -472,7 +484,10 @@ def cmd_supervise(task_id):
     cmd = [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
            "--permission-mode", MODES.get(meta["mode"], "default"),
            "--mcp-config", mcp_config(directory, meta["browser"], headed=display is not None),
-           "--permission-prompt-tool", "mcp__cocode__approve"]
+           "--permission-prompt-tool", "mcp__cocode__approve",
+           # Lets the phone switch a running task to 全部放行; without it Claude Code
+           # refuses set_permission_mode bypassPermissions and keeps asking.
+           "--allow-dangerously-skip-permissions"]
     if meta.get("model"):
         cmd += ["--model", meta["model"]]
     if meta.get("effort") in EFFORTS:
@@ -535,6 +550,13 @@ def cmd_supervise(task_id):
             state["interrupted"] = True
             note("info", "Interrupted from the phone.")
             control({"subtype": "interrupt"})
+        elif kind == "model":
+            # None goes back to the server default (ANTHROPIC_MODEL).
+            control({"subtype": "set_model", "model": message.get("model") or "default"})
+            m = read_json(meta_path, meta)
+            m["model"] = message.get("model")
+            write_json(meta_path, m)
+            note("info", "Model: %s" % (message.get("model") or "server default"))
         elif kind == "mode" and message.get("mode") in MODES:
             control({"subtype": "set_permission_mode", "mode": MODES[message["mode"]]})
             m = read_json(meta_path, meta)
@@ -634,10 +656,11 @@ def cmd_send(arg):
         fail("no such task")
     nonce = safe_id(req.get("nonce") or os.urandom(8).hex())
     kind = req.get("kind")
-    if kind not in ("message", "interrupt", "mode"):
+    if kind not in ("message", "interrupt", "mode", "model"):
         fail("bad kind")
     if kind == "mode" and req.get("mode") not in MODES:
         fail("bad mode")
+    model = clean_model(req.get("model")) if kind == "model" else None
     inbox = Inbox(directory)
     name = "%d-%s.json" % (int(time.time() * 1000), nonce)
     lock = inbox.lock()
@@ -649,7 +672,7 @@ def cmd_send(arg):
         meta = read_json(meta_path, {})
         if current_status(meta) not in ("running", "waiting") or meta.get("closing"):
             fail("not running")
-        message = {"kind": kind, "text": req.get("text") or "", "mode": req.get("mode"),
+        message = {"kind": kind, "text": req.get("text") or "", "mode": req.get("mode"), "model": model,
                    "attachments": clean_attachments(req.get("attachments"))}
         write_json(os.path.join(inbox.folder, name), message)
     finally:
@@ -697,23 +720,36 @@ def summary(meta, directory):
         "browser": meta.get("browser"), "status": status, "created": meta.get("created"),
         "updated": meta.get("updated"), "sessionId": meta.get("sessionId"), "costUsd": meta.get("costUsd"),
         "exitCode": meta.get("exitCode"), "approvals": approvals, "effort": meta.get("effort"),
+        "model": meta.get("model"),
         # Whether `send` can still reach the running claude.
         "accepting": status in ("running", "waiting") and not meta.get("closing"),
     }
 
 
-def cmd_poll(task_id, offset):
+def cmd_poll(task_id, offset, end=None):
+    """Events from byte `offset` on. A negative offset -N starts at the last N bytes
+    (from a line start), so a long task opens on its newest messages; "start" says
+    where they begin. With `end`, returns only the whole lines in [offset, end): the
+    earlier part, loaded when the user scrolls up."""
     directory = task_dir(task_id)
     meta = read_json(os.path.join(directory, "meta.json"))
     if meta is None:
         fail("no such task")
     try:
-        offset = max(0, int(offset))
+        offset = int(offset)
+        end = None if end is None else max(0, int(end))
     except ValueError:
         fail("bad offset")
     events_path = os.path.join(directory, "events.jsonl")
+    if end is not None:
+        out(earlier_events(events_path, max(0, offset), end))
+        return
     with open(events_path, "rb") as f:
         size = os.fstat(f.fileno()).st_size
+        start = None
+        if offset < 0:
+            offset = line_start(f, max(0, size + offset))
+            start = offset
         f.seek(offset)
         data = f.read(POLL_CHUNK)
         # Only hand back whole lines; the rest arrives on the next poll.
@@ -729,10 +765,61 @@ def cmd_poll(task_id, offset):
         else:
             data, consumed = b"", 0  # A line still being written.
     result = summary(meta, directory)
+    if start is not None:
+        result["start"] = start
     result["offset"] = offset + consumed
     result["more"] = result["offset"] < size and consumed > 0
     result["events"] = data.decode("utf-8", "replace")
     out(result)
+
+
+def line_start(f, at):
+    """The first line start at or after byte `at`."""
+    if at <= 0:
+        return 0
+    f.seek(at - 1)
+    while True:
+        chunk = f.read(64 * 1024)
+        if not chunk:
+            return f.tell()
+        newline = chunk.find(b"\n")
+        if newline >= 0:
+            return f.tell() - len(chunk) + newline + 1
+
+def earlier_events(path, begin, end):
+    """Whole lines from the line holding byte `begin` up to line start `end`, so the
+    reply always has at least one line. Over-long lines (screenshots) are shrunk the
+    same way polling does."""
+    with open(path, "rb") as f:
+        end = min(end, os.fstat(f.fileno()).st_size)
+        begin = prev_line_start(f, min(begin, max(0, end - 1)))
+        f.seek(begin)
+        data = f.read(end - begin)
+    lines = []
+    for line in data.split(b"\n"):
+        if len(line) > POLL_CHUNK:
+            try:
+                line = json.dumps(shrink(json.loads(line)), ensure_ascii=False).encode("utf-8")
+            except ValueError:
+                continue
+        if line:
+            lines.append(line)
+    events = b"".join(line + b"\n" for line in lines)
+    return {"start": begin, "events": events.decode("utf-8", "replace")}
+
+
+def prev_line_start(f, at):
+    """The start of the line holding byte `at`."""
+    pos = at
+    while pos > 0:
+        step = min(64 * 1024, pos)
+        f.seek(pos - step)
+        chunk = f.read(step)
+        newline = chunk.rfind(b"\n")
+        if newline >= 0:
+            return pos - step + newline + 1
+        pos -= step
+    return 0
 
 
 def long_line(f, start):
@@ -999,7 +1086,7 @@ def main():
     os.chmod(ROOT, 0o700)
     commands = {
         ("version", 0): cmd_version, ("start", 1): cmd_start, ("follow", 1): cmd_follow, ("send", 1): cmd_send,
-        ("_supervise", 1): cmd_supervise, ("poll", 2): cmd_poll, ("answer", 3): cmd_answer,
+        ("_supervise", 1): cmd_supervise, ("poll", 2): cmd_poll, ("poll", 3): cmd_poll, ("answer", 3): cmd_answer,
         ("stop", 1): cmd_stop, ("list", 0): cmd_list, ("delete", 1): cmd_delete,
         ("ls", 1): cmd_ls, ("file", 2): cmd_file, ("setenv", 0): cmd_setenv, ("setenv", 1): cmd_setenv,
         ("clone", 0): cmd_clone, ("clone", 1): cmd_clone,

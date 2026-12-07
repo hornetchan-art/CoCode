@@ -27,6 +27,18 @@ _running = {}
 
 TIMEOUT = 30 * 60  # Deny after 30 minutes without an answer.
 MODES = ("default", "acceptEdits", "bypassPermissions", "plan")
+# Tools that need the user even in "auto": they ask a question or present a plan.
+ALWAYS_ASK = ("AskUserQuestion", "ExitPlanMode")
+
+
+def auto_mode(folder):
+    """True when the task's mode is "auto" (全部放行), read fresh from meta.json so a
+    switch on the phone also releases a request that's already waiting."""
+    try:
+        with open(os.path.join(os.path.dirname(folder), "meta.json"), encoding="utf-8") as f:
+            return json.load(f).get("mode") == "auto"
+    except (OSError, ValueError, AttributeError):
+        return False
 
 TOOL = {
     "name": "approve",
@@ -57,6 +69,9 @@ def write_answer(path, answer):
 
 
 def ask(folder, args, msg_id=None):
+    tool = args.get("tool_name", "")
+    if tool not in ALWAYS_ASK and auto_mode(folder):
+        return {"behavior": "allow", "updatedInput": args.get("input") or {}}
     req_id = uuid.uuid4().hex[:16]
     if msg_id is not None:
         _running[msg_id] = req_id
@@ -80,6 +95,10 @@ def ask(folder, args, msg_id=None):
                 answer = json.load(f)
             break
         except (OSError, ValueError):
+            if tool not in ALWAYS_ASK and auto_mode(folder):
+                answer = {"allow": True, "message": "", "auto": True}
+                write_answer(answer_path, answer)
+                break
             time.sleep(0.5)
     else:
         answer = {"allow": False, "message": "No answer from the phone within 30 minutes."}

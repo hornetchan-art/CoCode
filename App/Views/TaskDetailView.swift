@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 struct TaskDetailView: View {
     @StateObject private var watcher: TaskWatcher
     @EnvironmentObject private var tasks: TaskCenter
+    @EnvironmentObject private var chat: ChatEngine
+    /// "" is the server default.
+    @State private var model = ""
     @State private var draft = ""
     @State private var mode: TaskMode = .ask
     @State private var effort: TaskEffort = .standard
@@ -27,6 +30,21 @@ struct TaskDetailView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         header
+                        if watcher.earlierStart > 0 {
+                            Button {
+                                Task {
+                                    let added = await watcher.loadEarlier()
+                                    // Keep the reader where they were: the old first row moved down.
+                                    if added > 0 { proxy.scrollTo(added, anchor: .top) }
+                                }
+                            } label: {
+                                Label(watcher.loadingEarlier ? L.t("加载中…", "Loading…") : L.t("加载更早的消息", "Load earlier messages"),
+                                      systemImage: "arrow.up.circle")
+                                    .font(Theme.text(13)).frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(PillButtonStyle())
+                            .disabled(watcher.loadingEarlier)
+                        }
                         ForEach(Array(watcher.transcript.rows.enumerated()), id: \.offset) { _, row in
                             rowView(row)
                         }
@@ -44,7 +62,10 @@ struct TaskDetailView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
-                .onChange(of: watcher.transcript.rows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
+                // Opens at the newest message. Follows new ones (the last row changes), but not
+                // earlier ones loaded at the top.
+                .defaultScrollAnchor(.bottom)
+                .onChange(of: watcher.transcript.rows.last) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             }
             if !watcher.transcript.todos.isEmpty {
                 TodoStrip(todos: watcher.transcript.todos).padding(.horizontal, 14).padding(.bottom, 6)
@@ -90,7 +111,11 @@ struct TaskDetailView: View {
         }
         .onChange(of: watcher.summary?.id) { _, _ in
             effort = TaskEffort(rawValue: watcher.summary?.effort ?? "") ?? .standard
+            model = watcher.summary?.model ?? ""
         }
+        .task { if chat.models.isEmpty { await chat.loadModels() } }
+        // A model picked while it runs applies from its next step.
+        .onChange(of: model) { _, value in Task { await watcher.changeModel(value) } }
         .onChange(of: pickerItems) { _, items in
             Task {
                 for item in items {
@@ -138,7 +163,15 @@ struct TaskDetailView: View {
                     Spacer(minLength: 40)
                     VStack(alignment: .leading, spacing: 4) {
                         if !text.isEmpty { Text(text).font(Theme.text(15)) }
-                        ForEach(files, id: \.self) { Label($0, systemImage: "paperclip").font(Theme.text(12.5)) }
+                        let photos = files.filter(RemoteImageThumb.isImage)
+                        if !photos.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) { ForEach(photos, id: \.self) { RemoteImageThumb(path: $0) } }
+                            }
+                        }
+                        ForEach(files.filter { !RemoteImageThumb.isImage($0) }, id: \.self) {
+                            Label(($0 as NSString).lastPathComponent, systemImage: "paperclip").font(Theme.text(12.5))
+                        }
                     }
                     .foregroundStyle(Theme.page)
                     .padding(.horizontal, 13).padding(.vertical, 9)
@@ -210,6 +243,19 @@ struct TaskDetailView: View {
         return watcher.transcript.slashCommands.filter { typed.isEmpty || $0.lowercased().hasPrefix(typed) }.prefix(12).map { $0 }
     }
 
+    /// The endpoint's Claude models, plus the task's own if the list doesn't have it.
+    private var modelChoices: [String] {
+        var choices = ClaudeCodeModels.choices(chat.models.map(\.id))
+        if !model.isEmpty, !choices.contains(model) { choices.insert(model, at: 0) }
+        return choices
+    }
+
+    /// "kiro/claude-opus-5.5" -> "opus-5.5", to keep the pill short.
+    private static func shortModel(_ id: String) -> String {
+        let name = id.split(separator: "/").last.map(String.init) ?? id
+        return name.hasPrefix("claude-") ? String(name.dropFirst(7)) : name
+    }
+
     private var canSend: Bool {
         !watcher.sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
@@ -218,13 +264,26 @@ struct TaskDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
-                    ForEach(TaskMode.allCases) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) }
+                    ForEach(TaskMode.allCases) { m in
+                        Button(m.title) {
+                            mode = m
+                            Task { await watcher.changeMode(m) }
+                        }
+                        .buttonStyle(PillButtonStyle(filled: mode == m))
+                    }
                     Menu {
+                        Picker(L.t("模型", "Model"), selection: $model) {
+                            Text(L.t("服务器默认", "Server default")).tag("")
+                            ForEach(modelChoices, id: \.self) { Text($0).tag($0) }
+                        }
+                        .pickerStyle(.menu)
                         Picker(L.t("思考强度", "Effort"), selection: $effort) {
                             ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }
                         }
+                        .pickerStyle(.menu)
                     } label: {
-                        Label(L.t("强度：", "Effort: ") + effort.title, systemImage: "brain").font(Theme.text(13, .medium))
+                        Label((model.isEmpty ? L.t("默认模型", "Default model") : Self.shortModel(model)) + " · " + effort.title,
+                              systemImage: "cpu").font(Theme.text(13, .medium))
                     }
                 }
             }
@@ -274,7 +333,7 @@ struct TaskDetailView: View {
                         let text = draft, files = attachments
                         draft = ""
                         attachments = []
-                        Task { await watcher.submit(text, attachments: files, mode: mode, effort: effort) }
+                        Task { await watcher.submit(text, attachments: files, mode: mode, effort: effort, model: model) }
                     } label: {
                         Image(systemName: watcher.sending ? "ellipsis.circle" : "arrow.up.circle.fill").font(.system(size: 30))
                     }
@@ -293,7 +352,7 @@ private struct AttachmentChip: View {
     var body: some View {
         Group {
             if let image = attachment.thumbnail {
-                Image(uiImage: image).resizable().scaledToFill()
+                Image(uiImage: image).resizable().scaledToFill().opensImage(image)
             } else {
                 VStack(spacing: 2) {
                     Image(systemName: "doc")

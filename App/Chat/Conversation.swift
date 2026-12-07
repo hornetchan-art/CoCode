@@ -166,7 +166,8 @@ struct Conversation: Codable, Identifiable, Hashable {
 
 /// Rows shown for a conversation.
 enum ChatRow: Identifiable, Hashable {
-    case user(id: String, text: String, images: Int)
+    /// `images` are the base64 JPEGs still in the conversation.
+    case user(id: String, text: String, images: [String])
     case assistant(id: String, text: String)
     case tool(id: String, name: String, summary: String, result: String?, isError: Bool, image: String?)
     /// "Earlier messages were summarized" divider.
@@ -204,8 +205,8 @@ enum ChatRow: Identifiable, Hashable {
             let blocks = message["content"]?.arrayValue ?? (message["content"]?.stringValue.map { [["type": "text", "text": .string($0)]] } ?? [])
             if message["role"]?.stringValue == "user" {
                 let texts = blocks.filter { $0["type"]?.stringValue == "text" }.compactMap { $0["text"]?.stringValue }
-                let images = blocks.filter { $0["type"]?.stringValue == "image" }.count
-                if !texts.isEmpty || images > 0 {
+                let images = blocks.filter { $0["type"]?.stringValue == "image" }.compactMap { $0["source"]?["data"]?.stringValue }
+                if !texts.isEmpty || !images.isEmpty {
                     rows.append(.user(id: "u\(m)", text: texts.joined(separator: "\n"), images: images))
                 }
                 for block in blocks where block["type"]?.stringValue == "tool_result" {

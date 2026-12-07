@@ -104,7 +104,6 @@ struct CodeBlock: View {
 struct Base64Image: View {
     let data: String
     var maxHeight: CGFloat = 220
-    @State private var expanded = false
 
     var body: some View {
         if let image = Data(base64Encoded: data).flatMap(UIImage.init(data:)) {
@@ -113,14 +112,7 @@ struct Base64Image: View {
                 .scaledToFit()
                 .frame(maxHeight: maxHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
-                .onTapGesture { expanded = true }
-                .sheet(isPresented: $expanded) {
-                    ScrollView([.horizontal, .vertical]) {
-                        Image(uiImage: image).resizable().scaledToFit()
-                    }
-                    .background(Color.black.ignoresSafeArea())
-                    .presentationDragIndicator(.visible)
-                }
+                .opensImage(image)
         }
     }
 }

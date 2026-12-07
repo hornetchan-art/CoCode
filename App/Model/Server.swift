@@ -109,6 +109,8 @@ struct TaskSummary: Codable, Identifiable, Hashable {
     var costUsd: Double?
     var exitCode: Int?
     var effort: String?
+    /// The task's --model; nil is the server default.
+    var model: String?
     /// The running Claude Code takes new messages (cocode-run 4+); nil from older servers.
     var accepting: Bool?
 
@@ -150,16 +152,19 @@ struct PollResult: Codable {
     var costUsd: Double?
     var exitCode: Int?
     var effort: String?
+    var model: String?
     var accepting: Bool?
     var approvals: [ApprovalRequest]
     var offset: Int
     var more: Bool
     var events: String
+    /// Where `events` begin when the poll asked for the newest part only (cocode-run 6+).
+    var start: Int?
 
     var summary: TaskSummary {
         TaskSummary(id: id, title: title, cwd: cwd, mode: mode, browser: browser, status: status,
                     created: created, updated: updated, sessionId: sessionId, costUsd: costUsd, exitCode: exitCode,
-                    effort: effort, accepting: accepting)
+                    effort: effort, model: model, accepting: accepting)
     }
 }
 

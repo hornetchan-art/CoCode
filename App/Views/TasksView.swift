@@ -176,7 +176,14 @@ struct NewTaskSheet: View {
                         }
                         ForEach(attachments) { attachment in
                             HStack {
-                                Label(attachment.name, systemImage: attachment.thumbnail == nil ? "doc" : "photo").font(Theme.text(13)).lineLimit(1)
+                                if let image = attachment.thumbnail {
+                                    Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                        .opensImage(image)
+                                    Text(attachment.name).font(Theme.text(13)).lineLimit(1)
+                                } else {
+                                    Label(attachment.name, systemImage: "doc").font(Theme.text(13)).lineLimit(1)
+                                }
                                 Spacer()
                                 Button { attachments.removeAll { $0.id == attachment.id } } label: { Image(systemName: "xmark.circle") }
                             }

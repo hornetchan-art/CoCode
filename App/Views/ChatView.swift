@@ -109,9 +109,10 @@ struct ChatView: View {
             HStack {
                 Spacer(minLength: 40)
                 VStack(alignment: .trailing, spacing: 4) {
-                    if images > 0 {
-                        Label(L.t("\(images) 张图片", "\(images) image\(images == 1 ? "" : "s")"), systemImage: "photo")
-                            .font(Theme.text(12)).foregroundStyle(Theme.page.opacity(0.7))
+                    if !images.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(Array(images.enumerated()), id: \.offset) { _, data in Base64Image(data: data, maxHeight: 140) }
+                        }
                     }
                     if !text.isEmpty {
                         Text(text).font(Theme.text(15.5)).textSelection(.enabled)
@@ -171,6 +172,7 @@ struct ChatView: View {
                         ForEach(Array(images.enumerated()), id: \.offset) { index, image in
                             Image(uiImage: image).resizable().scaledToFill().frame(width: 54, height: 54)
                                 .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .opensImage(image)
                                 .overlay(alignment: .topTrailing) {
                                     Button { images.remove(at: index) } label: {
                                         Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.ink, Theme.page)

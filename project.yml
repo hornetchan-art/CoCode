@@ -40,6 +40,11 @@ targets:
           - "Resources/**"
       - path: App/Resources
         buildPhase: resources
+      # The server scripts ship inside the app, so it installs the matching version itself.
+      - path: server/cocode-run
+        buildPhase: resources
+      - path: server/cocode-approve
+        buildPhase: resources
     dependencies:
       - package: Citadel
       - package: swift-nio-ssh
