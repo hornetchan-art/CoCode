@@ -227,6 +227,10 @@ struct TaskDetailView: View {
             } onRevise: { feedback in
                 Task { await watcher.answer(request, allow: false, message: feedback ?? "Keep planning; the user wants changes.") }
             }
+        case "Sudo":
+            SudoCard(request: request) { allow, message in
+                Task { await watcher.answer(request, allow: allow, message: message) }
+            }
         default:
             RemoteApprovalCard(request: request) { allow, message in
                 Task { await watcher.answer(request, allow: allow, message: message) }
@@ -256,17 +260,14 @@ struct TaskDetailView: View {
         return name.hasPrefix("claude-") ? String(name.dropFirst(7)) : name
     }
 
-    /// "上下文 ~45K / 200K", from the main agent's latest request.
-    @ViewBuilder
+    /// "上下文 ~45K / 200K", from the main agent's latest request; "—" until one reports usage.
     private var contextLabel: some View {
         let used = watcher.transcript.contextTokens
-        if used > 0 {
-            let window = watcher.transcript.contextWindow
-                ?? ((watcher.summary?.model ?? model).contains("[1m]") ? 1_000_000 : 200_000)
-            Text(L.t("上下文 ", "Context ") + "~\(Self.tokens(used)) / \(Self.tokens(window))")
-                .font(Theme.text(11.5)).monospacedDigit().lineLimit(1).fixedSize()
-                .foregroundStyle(used > window * 6 / 10 ? Theme.orange : Theme.haze)
-        }
+        let window = watcher.transcript.contextWindow
+            ?? ((watcher.summary?.model ?? model).contains("[1m]") ? 1_000_000 : 200_000)
+        return Text(L.t("上下文 ", "Context ") + (used > 0 ? "~\(Self.tokens(used))" : "—") + " / \(Self.tokens(window))")
+            .font(Theme.text(11.5)).monospacedDigit().lineLimit(1).fixedSize()
+            .foregroundStyle(used > window * 6 / 10 ? Theme.orange : Theme.haze)
     }
 
     private static func tokens(_ n: Int) -> String {
@@ -305,7 +306,7 @@ struct TaskDetailView: View {
                         }
                     }
                 }
-                    contextLabel
+                contextLabel
             }
             if active, effort.value != watcher.summary?.effort {
                 Text(L.t("思考强度从下一轮开始生效。", "Effort applies from the next run."))
@@ -558,6 +559,45 @@ private struct PlanCard: View {
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 12).fill(Theme.deep))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.yellow.opacity(0.6), lineWidth: 1))
+    }
+}
+
+/// A command Claude Code wants to run with sudo. What's shown is decoded from the same
+/// bytes the approval signs, so a request edited on the server can't show one command
+/// and run another.
+private struct SudoCard: View {
+    let request: ApprovalRequest
+    let onAnswer: (Bool, String?) -> Void
+    @State private var reason = ""
+
+    var body: some View {
+        let sudo = SudoApproval.parse(request)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                StatusDot(color: Theme.pink, busy: true)
+                Text(L.t("Claude Code 想用 sudo 运行", "Claude Code wants to run with sudo")).font(Theme.display(15))
+            }
+            if let sudo {
+                ScrollView {
+                    Text("# " + sudo.commandLine).font(Theme.mono(12.5)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }
+                .frame(maxHeight: 180)
+                Text(L.t("身份 \(sudo.user) · 目录 \(sudo.cwd)", "As \(sudo.user) · in \(sudo.cwd)"))
+                    .font(Theme.text(12)).foregroundStyle(Theme.haze)
+                TextField(L.t("拒绝理由（可选，会告诉它）", "Reason if denying (optional, sent to Claude)"), text: $reason).fieldStyle()
+                HStack {
+                    Button(L.t("不行", "Deny")) { onAnswer(false, reason.isEmpty ? nil : reason) }.buttonStyle(PillButtonStyle())
+                    Button(L.t("允许这一次", "Allow once")) { onAnswer(true, nil) }.buttonStyle(PillButtonStyle(filled: true))
+                }
+            } else {
+                Text(L.t("这个请求读不懂，只能拒绝。", "This request can't be read, so it can only be denied."))
+                    .font(Theme.text(13)).foregroundStyle(Theme.haze)
+                Button(L.t("拒绝", "Deny")) { onAnswer(false, "The phone couldn't read this sudo request.") }.buttonStyle(PillButtonStyle())
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.deep))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.pink.opacity(0.7), lineWidth: 1))
     }
 }
 

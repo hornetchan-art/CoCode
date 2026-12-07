@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject private var tasks: TaskCenter
@@ -237,6 +238,10 @@ struct ServerEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var server: Server
     @State private var password = ""
+    @State private var keyText = ""
+    @State private var keyPassphrase = ""
+    @State private var importingKey = false
+    @State private var keyStatus: String?
     @State private var status: String?
     @State private var output: String?
     @State private var working = false
@@ -257,9 +262,12 @@ struct ServerEditor: View {
                     HStack {
                         Button(L.t("用 SSH 密钥", "SSH key")) { server.auth = .key }.buttonStyle(PillButtonStyle(filled: server.auth == .key))
                         Button(L.t("用密码", "Password")) { server.auth = .password }.buttonStyle(PillButtonStyle(filled: server.auth == .password))
+                        Button(L.t("导入私钥", "Import key")) { server.auth = .imported }.buttonStyle(PillButtonStyle(filled: server.auth == .imported))
                     }
                     if server.auth == .password {
                         SecureField(L.t("密码（存在钥匙串里）", "Password (kept in the Keychain)"), text: $password).fieldStyle()
+                    } else if server.auth == .imported {
+                        importedKeySection
                     } else {
                         Text(L.t("先把“设置”里的公钥加到服务器的 ~/.ssh/authorized_keys。", "Add the public key from Settings to ~/.ssh/authorized_keys on the server first."))
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze)
@@ -361,6 +369,57 @@ struct ServerEditor: View {
                     Button(L.t("保存", "Save")) { persist(); dismiss() }.disabled(server.host.isEmpty || server.user.isEmpty)
                 }
             }
+        }
+    }
+
+    /// A .pem / id_ed25519 file, picked or pasted. Checked before it's saved.
+    @ViewBuilder
+    private var importedKeySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let saved = try? ImportedKey.load(for: server.id) {
+                Text(L.t("已导入 ", "Imported ") + ImportedKey.typeName(saved) + " · "
+                     + SSHKeys.fingerprint(openSSHLine: ImportedKey.publicKeyLine(saved)))
+                    .font(Theme.mono(11.5)).foregroundStyle(Theme.haze)
+            }
+            Button(L.t("选择密钥文件", "Choose key file")) { importingKey = true }.buttonStyle(PillButtonStyle())
+            TextField(L.t("或者粘贴私钥（-----BEGIN … PRIVATE KEY-----）", "Or paste the private key (-----BEGIN … PRIVATE KEY-----)"),
+                      text: $keyText, axis: .vertical)
+                .lineLimit(2 ... 6).font(Theme.mono(11)).textInputAutocapitalization(.never).autocorrectionDisabled().fieldStyle()
+            SecureField(L.t("密钥密码（没有就空着）", "Key passphrase (leave empty if none)"), text: $keyPassphrase).fieldStyle()
+            Button(L.t("保存这把密钥", "Save this key")) { saveKey(keyText) }
+                .buttonStyle(PillButtonStyle(filled: true)).disabled(keyText.isEmpty)
+            if let keyStatus { Text(keyStatus).font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true) }
+            Text(L.t("支持 Ed25519 和 ECDSA；RSA 不支持。私钥只存在这台手机的钥匙串里。对应的公钥要在服务器的 ~/.ssh/authorized_keys 里。",
+                     "Ed25519 and ECDSA work; RSA doesn't. The key stays in this phone's Keychain. Its public half must be in ~/.ssh/authorized_keys on the server."))
+                .font(Theme.text(12)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+        }
+        .fileImporter(isPresented: $importingKey, allowedContentTypes: [.item]) { result in
+            do {
+                let url = try result.get()
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let data = try Data(contentsOf: url)
+                guard data.count < 64 * 1024, let text = String(data: data, encoding: .utf8) else {
+                    keyStatus = L.t("这不是文本格式的私钥文件。", "That isn't a text private key file.")
+                    return
+                }
+                saveKey(text)
+            } catch {
+                keyStatus = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveKey(_ text: String) {
+        do {
+            let key = try ImportedKey.parse(text, passphrase: keyPassphrase)
+            Keychain.setString(text, for: ImportedKey.keyAccount(server.id))
+            Keychain.setString(keyPassphrase.isEmpty ? nil : keyPassphrase, for: ImportedKey.passphraseAccount(server.id))
+            tasks.resetConnection(server.id)
+            keyText = ""
+            keyStatus = L.t("已保存 \(ImportedKey.typeName(key))。公钥：\n", "Saved \(ImportedKey.typeName(key)). Public key:\n") + ImportedKey.publicKeyLine(key)
+        } catch {
+            keyStatus = error.localizedDescription
         }
     }
 
@@ -488,14 +547,30 @@ struct ServerEditor: View {
             set(i, .running)
             do {
                 try await tasks.createUser(on: server, name: Self.regularUser)
+                // Still root here: let the new user's sudo go through this phone.
+                let sudoStep = step(L.t("sudo 改成手机确认", "Make sudo ask this phone"))
+                set(sudoStep, .running)
+                var phoneSudo = false
+                do {
+                    let warnings = try await tasks.installSudoApproval(on: server, user: Self.regularUser)
+                    phoneSudo = true
+                    set(sudoStep, .done, ([L.t("任务里每条 sudo 命令都要你在手机上点“允许”才会执行。", "Every sudo command in a task runs only after you tap Allow on this phone.")]
+                                          + warnings).joined(separator: "\n"))
+                } catch {
+                    // Not fatal: without it the user simply has no sudo.
+                    set(sudoStep, .failed, error.localizedDescription + "\n" + L.t("\(Self.regularUser) 不会有 sudo。", "\(Self.regularUser) won't have sudo."))
+                }
                 // Same host and host key; log in as the new user with this phone's key from now on.
                 server.user = Self.regularUser
                 server.auth = .key
                 if let saved = tasks.servers.first(where: { $0.id == server.id }) { server.hostKey = saved.hostKey }
                 tasks.save(server)
                 try await tasks.ping(server)
-                set(i, .done, L.t("以后用 \(Self.regularUser) + 这台手机的密钥登录（没有 sudo）。任务的目录在 /home/\(Self.regularUser)。",
-                                  "From now on this server logs in as \(Self.regularUser) with this phone's key (no sudo). Task folders live in /home/\(Self.regularUser)."))
+                set(i, .done, phoneSudo
+                    ? L.t("以后用 \(Self.regularUser) + 这台手机的密钥登录（sudo 要手机确认）。任务的目录在 /home/\(Self.regularUser)。",
+                          "From now on this server logs in as \(Self.regularUser) with this phone's key (sudo asks this phone). Task folders live in /home/\(Self.regularUser).")
+                    : L.t("以后用 \(Self.regularUser) + 这台手机的密钥登录（没有 sudo）。任务的目录在 /home/\(Self.regularUser)。",
+                          "From now on this server logs in as \(Self.regularUser) with this phone's key (no sudo). Task folders live in /home/\(Self.regularUser)."))
             } catch {
                 set(i, .failed, error.localizedDescription)
                 return

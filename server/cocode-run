@@ -21,7 +21,7 @@ in the app is ever interpreted by the shell):
                                   text?, attachments?, mode?}; fails with "not running" once
                                   the run is ending (then use follow)
   cocode-run poll <id> <offset>   new events since offset, status, approvals
-  cocode-run answer <id> <req> <b64json>   {allow: bool, message?, updatedInput?, mode?}
+  cocode-run answer <id> <req> <b64json>   {allow: bool, message?, updatedInput?, mode?, signature?}
   cocode-run stop <id>
   cocode-run list
   cocode-run delete <id>
@@ -45,7 +45,7 @@ import sys
 import time
 
 # Bump when the app depends on a change here; the app updates older copies.
-VERSION = 6
+VERSION = 7
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")
@@ -142,6 +142,34 @@ def load_env():
 
 def which(name, env):
     return shutil.which(name, path=env["PATH"])
+
+
+SUDO_HELPER = "/usr/local/sbin/cocode-sudo"
+SUDO_NOTE = ("On this server `sudo` works only with the user's approval on their phone: each sudo command "
+             "waits until they allow or deny it, up to 10 minutes. Give Bash calls that use sudo a long "
+             "timeout (600000 ms), run one sudo command at a time, and don't try other ways to get root. "
+             "If plain `sudo` says a password is required, call %s instead.")
+
+
+def sudo_shim(env, task_id):
+    """When the server has phone-approved sudo (installed by the app as root), puts a
+    `sudo` first on Claude Code's PATH that goes through it. Returns True if it did."""
+    sudo = shutil.which("sudo", path="/usr/bin:/bin:/usr/sbin:/sbin")
+    if not sudo or not os.path.exists(SUDO_HELPER):
+        return False
+    shim_dir = os.path.join(ROOT, "shim")
+    os.makedirs(shim_dir, exist_ok=True)
+    path = os.path.join(shim_dir, "sudo")
+    script = ('#!/bin/sh\n# Written by cocode-run: every sudo is approved on the phone.\n'
+              'exec %s -n %s --task "${COCODE_TASK_ID:-chat}" -- "$@"\n' % (sudo, SUDO_HELPER))
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(script)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+    env["PATH"] = shim_dir + os.pathsep + env["PATH"]
+    env["COCODE_TASK_ID"] = task_id
+    return True
 
 
 def pid_alive(pid):
@@ -488,6 +516,8 @@ def cmd_supervise(task_id):
            # Lets the phone switch a running task to 全部放行; without it Claude Code
            # refuses set_permission_mode bypassPermissions and keeps asking.
            "--allow-dangerously-skip-permissions"]
+    if sudo_shim(env, task_id):
+        cmd += ["--append-system-prompt", SUDO_NOTE % os.path.join(ROOT, "shim", "sudo")]
     if meta.get("model"):
         cmd += ["--model", meta["model"]]
     if meta.get("effort") in EFFORTS:
@@ -885,6 +915,10 @@ def cmd_answer(task_id, req_id, arg):
     if not os.path.exists(os.path.join(directory, "approvals", req_id + ".json")):
         fail("no such request")
     reply = {"allow": bool(answer.get("allow")), "message": answer.get("message") or ""}
+    signature = answer.get("signature")
+    if isinstance(signature, str) and len(signature) <= 128:
+        # The phone's approval of a sudo request; cocode-sudo checks it.
+        reply["signature"] = signature
     if isinstance(answer.get("updatedInput"), dict):
         reply["updatedInput"] = answer["updatedInput"]
     if answer.get("mode") in MODES:

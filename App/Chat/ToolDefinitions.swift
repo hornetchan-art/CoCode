@@ -30,7 +30,9 @@ enum ToolDefinitions {
             problems. Commands time out (default 120 s, max 1800 s). For longer jobs (builds, installs, \
             servers) set background: true; it returns a job id right away and the job keeps running after the \
             app closes; follow it with vps_job_output. Nothing is interactive: use -y flags; for prompts, \
-            passwords (sudo) or programs that need a terminal, use vps_terminal. To read or change files, prefer vps_read_file, vps_write_file and \
+            passwords or programs that need a terminal, use vps_terminal. On servers CoCode set up, sudo needs \
+            no password: each sudo command waits for the user to allow it on their phone (up to 10 minutes), \
+            so give such commands a long timeout_seconds and run one sudo at a time. To read or change files, prefer vps_read_file, vps_write_file and \
             vps_edit_file over cat, sed or heredocs.
             """,
              ["command": ["type": "string", "description": "Shell commands to run (bash)"], "server": server,

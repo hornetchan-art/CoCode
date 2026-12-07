@@ -19,7 +19,7 @@ struct RemoteRunner {
     /// and runs in a login bash (so PATH matches an interactive login), under
     /// `timeout` so a stuck command can't hang the app.
     func shell(_ command: String, timeoutSeconds: Int) async throws -> CommandOutput {
-        let script = Data(command.utf8).base64EncodedString()
+        let script = Data((Self.sudoShim + "\n" + command).utf8).base64EncodedString()
         let seconds = max(5, min(timeoutSeconds, 1800))
         return try await session.run("echo \(script) | base64 -d | timeout -k 5 \(seconds) bash -l 2>&1; echo \"__cocode_exit=$?\"",
                                      idempotent: false)
@@ -48,7 +48,10 @@ struct RemoteRunner {
         }
         var lines = ["command -v tmux >/dev/null || { echo __cocode_no_tmux; exit 3; }",
                      "S='\(session)'; T=\"=$S:\"; new=0",
-                     "tmux has-session -t \"=$S\" 2>/dev/null || { cd ~ && tmux new-session -d -s \"$S\" -x 200 -y 50 && new=1 && sleep 0.6; }"]
+                     "tmux has-session -t \"=$S\" 2>/dev/null || { cd ~ && tmux new-session -d -s \"$S\" -x 200 -y 50 && new=1 && sleep 0.6; }",
+                     // A new shell gets sudo through the phone too (its profile has already run by now).
+                     Self.sudoShim,
+                     "[ $new = 1 ] && [ -x \"$HOME/.cocode/shim/sudo\" ] && tmux send-keys -t \"$T\" \" export PATH=\\\"\\$HOME/.cocode/shim:\\$PATH\\\"; clear\" Enter && sleep 0.3"]
         if let text, !text.isEmpty {
             let b64 = Data(text.utf8).base64EncodedString()
             lines.append("t=$(printf %s '\(b64)' | base64 -d; echo x); tmux send-keys -t \"$T\" -l -- \"${t%x}\"")
@@ -87,6 +90,43 @@ struct RemoteRunner {
     func closeTerminal(name: String) async throws {
         let session = "cocode-" + String(name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(32))
         _ = try await self.session.run("tmux kill-session -t '=\(session)' 2>/dev/null; true")
+    }
+
+    // MARK: - sudo for the chat's commands, approved on the phone (see SudoApproval)
+
+    /// Shell lines that put ~/.cocode/shim/sudo first on PATH when the server has
+    /// phone-approved sudo. Run inside the login shell, since profiles reset PATH.
+    static let sudoShim = """
+    if [ -x /usr/local/sbin/cocode-sudo ]; then \
+    _cs=$(PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v sudo) && mkdir -p "$HOME/.cocode/shim" && \
+    { [ -x "$HOME/.cocode/shim/sudo" ] || { printf '#!/bin/sh\\nexec %s -n /usr/local/sbin/cocode-sudo --task "${COCODE_TASK_ID:-chat}" -- "$@"\\n' "$_cs" > "$HOME/.cocode/shim/sudo.tmp" \
+    && chmod 755 "$HOME/.cocode/shim/sudo.tmp" && mv -f "$HOME/.cocode/shim/sudo.tmp" "$HOME/.cocode/shim/sudo"; }; } && \
+    export PATH="$HOME/.cocode/shim:$PATH"; unset _cs; fi
+    """
+
+    /// sudo requests from the chat's commands that nobody has answered yet.
+    func pendingChatSudo() async throws -> [ApprovalRequest] {
+        let output = try await session.run("""
+            d="$HOME/.cocode/sudo"; [ -d "$d" ] || exit 0
+            find "$d" -maxdepth 1 -name 'sudo-*' -mmin +1440 -delete 2>/dev/null
+            for f in "$d"/sudo-*.json; do [ -f "$f" ] || continue; [ -e "${f%.json}.answer" ] && continue; \
+            printf 'REQ:%s\\n' "$(base64 < "$f" | tr -d '\\n')"; done
+            """)
+        return output.stdout.split(separator: "\n").compactMap { line in
+            guard line.hasPrefix("REQ:"), let data = Data(base64Encoded: String(line.dropFirst(4))) else { return nil }
+            return try? JSONDecoder().decode(ApprovalRequest.self, from: data)
+        }
+    }
+
+    /// Answers one; cocode-sudo checks `signature` before it runs anything.
+    func answerChatSudo(request: String, allow: Bool, message: String?, signature: String?) async throws {
+        let id = Self.id(request)
+        var payload: [String: JSONValue] = ["allow": .bool(allow), "message": .string(message ?? "")]
+        if let signature { payload["signature"] = .string(signature) }
+        _ = try await session.run("""
+            d="$HOME/.cocode/sudo"; [ -f "$d/\(id).json" ] && [ ! -e "$d/\(id).answer" ] || exit 0
+            printf %s '\(Self.encode(payload))' | base64 -d > "$d/\(id).answer.tmp" && mv -f "$d/\(id).answer.tmp" "$d/\(id).answer"
+            """, idempotent: false)
     }
 
     // MARK: - Files and background jobs for the chat assistant (plain shell, no CoCode scripts needed)
@@ -161,7 +201,7 @@ struct RemoteRunner {
     /// app closes. Output goes to ~/.cocode/jobs/<id>.log.
     func startJob(id: String, command: String) async throws -> Int {
         let id = Self.id(id)
-        let script = Data(command.utf8).base64EncodedString()
+        let script = Data((Self.sudoShim + "\n" + command).utf8).base64EncodedString()
         let dir = "\"$HOME\"/.cocode/jobs"
         let output = try await session.run("""
             mkdir -p \(dir) && cd \(dir) && echo \(script) | base64 -d > \(id).sh || exit 1
@@ -208,7 +248,7 @@ struct RemoteRunner {
     }
 
     /// cocode-run version this app needs and ships (server/cocode-run VERSION).
-    static let requiredVersion = 6
+    static let requiredVersion = 7
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
     static let scriptNames = ["cocode-run", "cocode-approve"]
@@ -321,10 +361,12 @@ struct RemoteRunner {
 
     /// updatedInput carries AskUserQuestion's answers; mode is how freely Claude Code
     /// works after an approved plan.
+    /// `signature` is this phone's approval of a sudo request (SudoApproval).
     func answer(id: String, request: String, allow: Bool, message: String?, updatedInput: JSONValue? = nil,
-                mode: TaskMode? = nil) async throws {
+                mode: TaskMode? = nil, signature: String? = nil) async throws {
         var payload: [String: JSONValue] = ["allow": .bool(allow), "message": .string(message ?? "")]
         if let updatedInput { payload["updatedInput"] = updatedInput }
+        if let signature { payload["signature"] = .string(signature) }
         if let mode { payload["mode"] = .string(mode.rawValue) }
         let _: OK = try await call("answer", Self.id(id), Self.id(request), Self.encode(payload))
     }
@@ -437,6 +479,60 @@ struct RemoteRunner {
         guard output.stdout.contains("user-ready") else {
             throw SSHError.remote(L.t("创建用户失败：", "Couldn't create the user: ") + (output.stderr + output.stdout).prefix(600))
         }
+    }
+
+    /// As root: lets `user` run commands as root only through cocode-sudo, which asks this
+    /// phone first. Installs the helper, the shared key (root-only, sent on stdin) and a
+    /// sudoers rule that allows that one program. Returns warnings worth showing.
+    func installSudoApproval(user: String, key: Data, helper: Data) async throws -> [String] {
+        guard user.range(of: "^[a-z_][a-z0-9_-]{0,31}$", options: .regularExpression) != nil, key.count >= 32 else {
+            throw SSHError.remote("bad user name or key")
+        }
+        let script = """
+        set -e
+        [ "$(id -u)" = 0 ] || { echo "not root"; exit 1; }
+        id -u \(user) >/dev/null
+        if ! command -v visudo >/dev/null; then
+          if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo >/dev/null
+          elif command -v dnf >/dev/null; then dnf install -y -q sudo; elif command -v yum >/dev/null; then yum install -y -q sudo; fi
+        fi
+        command -v visudo >/dev/null || { echo "sudo isn't installed and couldn't be"; exit 1; }
+        PY=$(command -v python3) || { echo "python3 is missing"; exit 1; }
+        IFS= read -r key
+        case "$key" in ""|*[!0-9a-f]*) echo "bad key"; exit 1;; esac
+        umask 077
+        mkdir -p /etc/cocode && chown root:root /etc/cocode && chmod 700 /etc/cocode
+        printf '%s\\n' "$key" > /etc/cocode/sudo.key.tmp && mv -f /etc/cocode/sudo.key.tmp /etc/cocode/sudo.key
+        umask 022
+        mkdir -p /usr/local/sbin
+        { printf '#!%s -I\\n' "$PY"; printf %s '\(helper.base64EncodedString())' | base64 -d | tail -n +2; } > /usr/local/sbin/cocode-sudo.tmp
+        chown root:root /usr/local/sbin/cocode-sudo.tmp && chmod 755 /usr/local/sbin/cocode-sudo.tmp
+        mv -f /usr/local/sbin/cocode-sudo.tmp /usr/local/sbin/cocode-sudo
+        # sudo skips files with a dot in their name, so the .tmp is never live.
+        printf '%s\\n' '# Written by CoCode: \(user) runs commands as root only after approval on the phone.' \\
+          'Defaults:\(user) !requiretty' '\(user) ALL=(root) NOPASSWD: /usr/local/sbin/cocode-sudo' > /etc/sudoers.d/cocode.tmp
+        chmod 440 /etc/sudoers.d/cocode.tmp
+        visudo -cf /etc/sudoers.d/cocode.tmp >/dev/null || { rm -f /etc/sudoers.d/cocode.tmp; echo "sudoers check failed"; exit 1; }
+        mv -f /etc/sudoers.d/cocode.tmp /etc/sudoers.d/cocode
+        grep -Eq '^[#@]includedir[[:space:]]+/etc/sudoers.d' /etc/sudoers || echo "warn-no-includedir"
+        sudo -l -U \(user) 2>/dev/null | grep -v cocode-sudo | grep -Eq '^[[:space:]]+\\(' && echo "warn-other-sudo"
+        echo "sudo-ready"
+        """
+        let hex = key.map { String(format: "%02x", $0) }.joined()
+        let output = try await session.run(script, input: hex + "\n", idempotent: false)
+        guard output.stdout.contains("sudo-ready") else {
+            throw SSHError.remote(L.t("设置 sudo 手机确认失败：", "Couldn't set up sudo approval: ") + (output.stderr + output.stdout).prefix(600))
+        }
+        var warnings: [String] = []
+        if output.stdout.contains("warn-no-includedir") {
+            warnings.append(L.t("/etc/sudoers 里没有 includedir /etc/sudoers.d，规则可能不生效。",
+                                "/etc/sudoers has no includedir /etc/sudoers.d, so the rule may not apply."))
+        }
+        if output.stdout.contains("warn-other-sudo") {
+            warnings.append(L.t("\(user) 还有别的 sudo 权限（比如在 sudo 或 wheel 组里），那部分不经过手机确认。",
+                                "\(user) has other sudo rights too (the sudo or wheel group, say); those skip the phone."))
+        }
+        return warnings
     }
 
     struct InstallProgress {

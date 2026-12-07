@@ -47,6 +47,9 @@ final class TaskCenter: ObservableObject {
     func delete(_ server: Server) {
         servers.removeAll { $0.id == server.id }
         Keychain.set(nil, for: server.passwordAccount)
+        Keychain.set(nil, for: SudoApproval.account(server.id))
+        Keychain.set(nil, for: ImportedKey.keyAccount(server.id))
+        Keychain.set(nil, for: ImportedKey.passphraseAccount(server.id))
         dropSession(server.id)
         persist()
         if currentServerID == server.id { currentServerID = servers.first?.id }
@@ -62,6 +65,9 @@ final class TaskCenter: ObservableObject {
     private func persist() {
         Persistence.save(servers, to: "servers.json")
     }
+
+    /// Reconnects next time, with new login details (an imported key, say).
+    func resetConnection(_ id: UUID) { dropSession(id) }
 
     private func dropSession(_ id: UUID) {
         if let session = sessions.removeValue(forKey: id) {
@@ -180,6 +186,17 @@ final class TaskCenter: ObservableObject {
         try await runner(for: server).createUser(name, publicKey: SSHKeys.publicKeyLine)
     }
 
+    /// As root: `user`'s sudo goes through this phone (see SudoApproval). Returns warnings.
+    func installSudoApproval(on server: Server, user: String) async throws -> [String] {
+        guard let helper = Bundle.main.url(forResource: "cocode-sudo", withExtension: nil).flatMap({ try? Data(contentsOf: $0) }) else {
+            throw SSHError.remote(L.t("这个版本的 App 里没有 cocode-sudo。", "This build of the app doesn't include cocode-sudo."))
+        }
+        guard let key = SudoApproval.key(for: server.id, create: true) else {
+            throw SSHError.remote(L.t("读不了钥匙串（手机锁着？），稍后再试。", "Couldn't read the Keychain (is the phone locked?). Try again."))
+        }
+        return try await runner(for: server).installSudoApproval(user: user, key: key, helper: helper)
+    }
+
     func updateScripts(on server: Server) async throws {
         try await runner(for: server).updateScripts()
     }
@@ -280,10 +297,41 @@ final class TaskCenter: ObservableObject {
         try await currentRunner().1.earlierEvents(id: id, from: from, end: end)
     }
 
-    func answer(id: String, request: String, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,
+    /// Allowing a sudo request signs it with the current server's sudo key; without the key
+    /// (Keychain locked, or set up on another phone) it fails instead of sending an empty approval.
+    func answer(id: String, request: ApprovalRequest, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,
                 mode: TaskMode? = nil) async throws {
-        try await currentRunner().1.answer(id: id, request: request, allow: allow, message: message,
-                                           updatedInput: updatedInput, mode: mode)
+        let (server, runner) = try currentRunner()
+        let signature = allow && request.tool == "Sudo" ? try Self.sudoSignature(request, server: server) : nil
+        try await runner.answer(id: id, request: request.id, allow: allow, message: message,
+                                updatedInput: updatedInput, mode: mode, signature: signature)
+    }
+
+    private static func sudoSignature(_ request: ApprovalRequest, server: Server) throws -> String {
+        guard let sudo = SudoApproval.parse(request), let signed = SudoApproval.signature(for: sudo, server: server.id) else {
+            throw SSHError.remote(L.t("这台手机没有这台服务器的 sudo 密钥（手机锁着，或者是在别的手机上设置的），批准不了。用 root 重新跑一次“设置”。",
+                                      "This phone has no sudo key for this server (the phone is locked, or it was set up on another phone), so it can't approve. Run Set up again as root."))
+        }
+        return signed
+    }
+
+    // MARK: - sudo from the chat's commands
+
+    func pendingChatSudo(on target: Server? = nil) async throws -> [ApprovalRequest] {
+        try await currentRunner(target).1.pendingChatSudo()
+    }
+
+    /// Signs an allowed request with that server's key; a missing key turns it into a deny.
+    func answerChatSudo(_ request: ApprovalRequest, allow: Bool, message: String? = nil, on target: Server? = nil) async throws {
+        let (server, runner) = try currentRunner(target)
+        let signature: String?
+        do {
+            signature = allow ? try Self.sudoSignature(request, server: server) : nil
+        } catch {
+            try? await runner.answerChatSudo(request: request.id, allow: false, message: "The phone has no sudo key for this server.", signature: nil)
+            throw error
+        }
+        try await runner.answerChatSudo(request: request.id, allow: allow, message: message, signature: signature)
     }
 
     func stop(id: String) async throws {

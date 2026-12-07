@@ -133,7 +133,7 @@ final class TaskWatcher: ObservableObject {
                 mode: TaskMode? = nil) async {
         approvals.removeAll { $0.id == request.id }
         do {
-            try await center.answer(id: id, request: request.id, allow: allow, message: message,
+            try await center.answer(id: id, request: request, allow: allow, message: message,
                                     updatedInput: updatedInput, mode: mode)
         } catch {
             self.error = error.localizedDescription
