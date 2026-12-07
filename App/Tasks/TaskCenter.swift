@@ -270,6 +270,10 @@ final class TaskCenter: ObservableObject {
         try await currentRunner().1.poll(id: id, offset: offset)
     }
 
+    func earlierEvents(id: String, from: Int, end: Int) async throws -> RemoteRunner.EarlierEvents {
+        try await currentRunner().1.earlierEvents(id: id, from: from, end: end)
+    }
+
     func answer(id: String, request: String, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,
                 mode: TaskMode? = nil) async throws {
         try await currentRunner().1.answer(id: id, request: request, allow: allow, message: message,

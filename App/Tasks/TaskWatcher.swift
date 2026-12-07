@@ -11,8 +11,18 @@ final class TaskWatcher: ObservableObject {
     @Published var error: String?
     @Published private(set) var sending = false
 
+    /// Bytes of events.jsonl before the loaded part; above 0, there's more to scroll back to.
+    @Published private(set) var earlierStart = 0
+    @Published private(set) var loadingEarlier = false
+
     private let center: TaskCenter
     private var offset = 0
+    /// The first poll asks for the newest part only, so a long task opens at once.
+    private var opened = false
+    /// Every event line loaded so far, to rebuild the transcript when earlier ones arrive.
+    private var loadedText = ""
+    /// How much is loaded at a time: on open and per "load earlier".
+    private static let window = 256 * 1024
     private var loop: Task<Void, Never>?
 
     init(id: String, center: TaskCenter) {
@@ -43,12 +53,20 @@ final class TaskWatcher: ObservableObject {
     @discardableResult
     func pollOnce() async -> Bool {
         let from = offset
+        let first = !opened
         do {
-            let result = try await center.poll(id: id, offset: from)
+            let result = try await center.poll(id: id, offset: first ? -Self.window : from)
             // Another poll (from answer, follow or stop) finished first and already
             // took these events; ingesting them again would duplicate rows.
             guard offset == from else { return true }
-            if !result.events.isEmpty { transcript.ingest(result.events) }
+            if first {
+                opened = true
+                earlierStart = result.start ?? 0
+            }
+            if !result.events.isEmpty {
+                transcript.ingest(result.events)
+                loadedText += result.events
+            }
             offset = result.offset
             summary = result.summary
             approvals = result.approvals
@@ -58,6 +76,44 @@ final class TaskWatcher: ObservableObject {
             self.error = error.localizedDescription
             return false
         }
+    }
+
+    /// Loads the window before what's shown and rebuilds the transcript.
+    /// Returns how many rows were added at the top, to keep the reader's place.
+    @discardableResult
+    func loadEarlier() async -> Int {
+        guard earlierStart > 0, !loadingEarlier else { return 0 }
+        loadingEarlier = true
+        defer { loadingEarlier = false }
+        do {
+            let end = earlierStart
+            let earlier = try await center.earlierEvents(id: id, from: max(0, end - Self.window), end: end)
+            guard earlierStart == end else { return 0 }
+            let before = transcript.rows.count
+            loadedText = earlier.events + loadedText
+            var rebuilt = TaskTranscript()
+            rebuilt.ingest(loadedText)
+            transcript = rebuilt
+            earlierStart = earlier.start
+            return max(0, transcript.rows.count - before)
+        } catch {
+            self.error = error.localizedDescription
+            return 0
+        }
+    }
+
+    /// A mode picked while it runs applies right away, so 全部放行 also releases
+    /// what's waiting for approval.
+    func changeMode(_ mode: TaskMode) async {
+        guard summary?.accepting == true, summary?.mode != mode.rawValue else { return }
+        do {
+            try await center.setMode(id: id, mode: mode)
+        } catch SSHError.notRunning {
+            return // The next message starts a new run in this mode.
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await pollOnce()
     }
 
     func answer(_ request: ApprovalRequest, allow: Bool, message: String? = nil, updatedInput: JSONValue? = nil,

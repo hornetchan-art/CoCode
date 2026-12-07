@@ -208,7 +208,7 @@ struct RemoteRunner {
     }
 
     /// cocode-run version this app needs (server/cocode-run VERSION).
-    static let requiredVersion = 5
+    static let requiredVersion = 6
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
     /// Replaces ~/.cocode/bin's scripts with the current ones from GitHub. Fast; leaves
@@ -281,8 +281,19 @@ struct RemoteRunner {
         return path
     }
 
+    /// A negative offset -N asks for the last N bytes (cocode-run 6+; older ones start at 0).
     func poll(id: String, offset: Int) async throws -> PollResult {
         try await call("poll", Self.id(id), String(offset))
+    }
+
+    struct EarlierEvents: Decodable {
+        var start: Int
+        var events: String
+    }
+
+    /// Whole event lines from about `from` up to `end`, for scrolling back.
+    func earlierEvents(id: String, from: Int, end: Int) async throws -> EarlierEvents {
+        try await call("poll", Self.id(id), String(from), String(end))
     }
 
     /// updatedInput carries AskUserQuestion's answers; mode is how freely Claude Code

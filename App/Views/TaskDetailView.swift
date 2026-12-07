@@ -27,6 +27,21 @@ struct TaskDetailView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         header
+                        if watcher.earlierStart > 0 {
+                            Button {
+                                Task {
+                                    let added = await watcher.loadEarlier()
+                                    // Keep the reader where they were: the old first row moved down.
+                                    if added > 0 { proxy.scrollTo(added, anchor: .top) }
+                                }
+                            } label: {
+                                Label(watcher.loadingEarlier ? L.t("加载中…", "Loading…") : L.t("加载更早的消息", "Load earlier messages"),
+                                      systemImage: "arrow.up.circle")
+                                    .font(Theme.text(13)).frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(PillButtonStyle())
+                            .disabled(watcher.loadingEarlier)
+                        }
                         ForEach(Array(watcher.transcript.rows.enumerated()), id: \.offset) { _, row in
                             rowView(row)
                         }
@@ -44,7 +59,10 @@ struct TaskDetailView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
-                .onChange(of: watcher.transcript.rows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
+                // Opens at the newest message. Follows new ones (the last row changes), but not
+                // earlier ones loaded at the top.
+                .defaultScrollAnchor(.bottom)
+                .onChange(of: watcher.transcript.rows.last) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             }
             if !watcher.transcript.todos.isEmpty {
                 TodoStrip(todos: watcher.transcript.todos).padding(.horizontal, 14).padding(.bottom, 6)
@@ -226,7 +244,13 @@ struct TaskDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
-                    ForEach(TaskMode.allCases) { m in Button(m.title) { mode = m }.buttonStyle(PillButtonStyle(filled: mode == m)) }
+                    ForEach(TaskMode.allCases) { m in
+                        Button(m.title) {
+                            mode = m
+                            Task { await watcher.changeMode(m) }
+                        }
+                        .buttonStyle(PillButtonStyle(filled: mode == m))
+                    }
                     Menu {
                         Picker(L.t("思考强度", "Effort"), selection: $effort) {
                             ForEach(TaskEffort.allCases) { Text($0.title).tag($0) }

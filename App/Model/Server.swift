@@ -155,6 +155,8 @@ struct PollResult: Codable {
     var offset: Int
     var more: Bool
     var events: String
+    /// Where `events` begin when the poll asked for the newest part only (cocode-run 6+).
+    var start: Int?
 
     var summary: TaskSummary {
         TaskSummary(id: id, title: title, cwd: cwd, mode: mode, browser: browser, status: status,
