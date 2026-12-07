@@ -119,6 +119,11 @@ struct Conversation: Codable, Identifiable, Hashable {
         for message in messages {
             for block in message["content"]?.arrayValue ?? [] {
                 if block["type"]?.stringValue == "image" { images += 1; continue }
+                // A PDF page is ~1500-3000 tokens; base64 bytes / 3 would count it many times over.
+                if block["type"]?.stringValue == "document" {
+                    bytes += (block["source"]?["data"]?.stringValue?.count ?? 0) / 20
+                    continue
+                }
                 if let inner = block["content"]?.arrayValue {
                     images += inner.filter { $0["type"]?.stringValue == "image" }.count
                 }
@@ -150,6 +155,7 @@ struct Conversation: Codable, Identifiable, Hashable {
                 switch block["type"]?.stringValue {
                 case "text": lines.append("\(role): \(block["text"]?.stringValue ?? "")")
                 case "image": lines.append("\(role): [image]")
+                case "document": lines.append("\(role): [PDF \(block["title"]?.stringValue ?? "")]")
                 case "tool_use":
                     let input = (try? (block["input"] ?? .null).encoded()).map { String(decoding: $0, as: UTF8.self) } ?? ""
                     lines.append("Assistant called \(block["name"]?.stringValue ?? "?")(\(input.prefix(300)))")
@@ -167,7 +173,8 @@ struct Conversation: Codable, Identifiable, Hashable {
 /// Rows shown for a conversation.
 enum ChatRow: Identifiable, Hashable {
     /// `images` are the base64 JPEGs still in the conversation.
-    case user(id: String, text: String, images: [String])
+    /// `files` are the names of attached PDFs and text files.
+    case user(id: String, text: String, images: [String], files: [String])
     case assistant(id: String, text: String)
     case tool(id: String, name: String, summary: String, result: String?, isError: Bool, image: String?)
     /// "Earlier messages were summarized" divider.
@@ -175,7 +182,7 @@ enum ChatRow: Identifiable, Hashable {
 
     var id: String {
         switch self {
-        case let .user(id, _, _), let .assistant(id, _), let .tool(id, _, _, _, _, _), let .marker(id, _): return id
+        case let .user(id, _, _, _), let .assistant(id, _), let .tool(id, _, _, _, _, _), let .marker(id, _): return id
         }
     }
 
@@ -188,7 +195,7 @@ enum ChatRow: Identifiable, Hashable {
         // Rows from messages before the cut have ids u<m>/a<m>-… with m < summaryUpTo.
         let index = all.firstIndex { row in
             switch row {
-            case let .user(id, _, _): return Int(id.dropFirst()) ?? 0 >= conversation.summaryUpTo
+            case let .user(id, _, _, _): return Int(id.dropFirst()) ?? 0 >= conversation.summaryUpTo
             case let .assistant(id, _): return Int(id.dropFirst().split(separator: "-").first ?? "") ?? 0 >= conversation.summaryUpTo
             default: return false
             }
@@ -198,16 +205,24 @@ enum ChatRow: Identifiable, Hashable {
         return rows
     }
 
+    /// How an attached text file starts in the message: `<file name="notes.md">`.
+    static let fileTagPrefix = "<file name=\""
+
     static func rows(for messages: [JSONValue]) -> [ChatRow] {
         var rows: [ChatRow] = []
         var toolRows: [String: Int] = [:]
         for (m, message) in messages.enumerated() {
             let blocks = message["content"]?.arrayValue ?? (message["content"]?.stringValue.map { [["type": "text", "text": .string($0)]] } ?? [])
             if message["role"]?.stringValue == "user" {
-                let texts = blocks.filter { $0["type"]?.stringValue == "text" }.compactMap { $0["text"]?.stringValue }
+                let allTexts = blocks.filter { $0["type"]?.stringValue == "text" }.compactMap { $0["text"]?.stringValue }
+                let texts = allTexts.filter { !$0.hasPrefix(fileTagPrefix) }
                 let images = blocks.filter { $0["type"]?.stringValue == "image" }.compactMap { $0["source"]?["data"]?.stringValue }
-                if !texts.isEmpty || !images.isEmpty {
-                    rows.append(.user(id: "u\(m)", text: texts.joined(separator: "\n"), images: images))
+                let files = blocks.filter { $0["type"]?.stringValue == "document" }.map { $0["title"]?.stringValue ?? "PDF" }
+                    + allTexts.filter { $0.hasPrefix(fileTagPrefix) }.map { text in
+                        String(text.dropFirst(fileTagPrefix.count).prefix { $0 != "\"" })
+                    }
+                if !texts.isEmpty || !images.isEmpty || !files.isEmpty {
+                    rows.append(.user(id: "u\(m)", text: texts.joined(separator: "\n"), images: images, files: files))
                 }
                 for block in blocks where block["type"]?.stringValue == "tool_result" {
                     guard let id = block["tool_use_id"]?.stringValue, let index = toolRows[id],

@@ -55,5 +55,7 @@ struct TaskAttachment: Identifiable {
         thumbnail = UIImage(data: data).map { Self.downscaled($0, longest: 400) }
     }
 
+    var isPDF: Bool { name.lowercased().hasSuffix(".pdf") }
+
     static let maxBytes = 20 * 1024 * 1024
 }

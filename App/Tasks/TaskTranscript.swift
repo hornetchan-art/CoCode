@@ -39,6 +39,10 @@ struct TaskTranscript {
     private(set) var slashCommands: [String] = []
     /// The latest todo list Claude Code wrote.
     private(set) var todos: [Todo] = []
+    /// Tokens in the main agent's latest request (input plus cache), i.e. how full its context is.
+    private(set) var contextTokens = 0
+    /// The model's context window, from the latest result event's `modelUsage`.
+    private(set) var contextWindow: Int?
 
     mutating func ingest(_ text: String) {
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -73,6 +77,12 @@ struct TaskTranscript {
                 rows.append(.info(info))
             }
         case "assistant":
+            // Subagents report their own usage; only the main agent's says how full the task's context is.
+            if event["parent_tool_use_id"]?.stringValue == nil, let usage = event["message"]?["usage"] {
+                let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                    .compactMap { usage[$0]?.intValue }.reduce(0, +)
+                if used > 0 { contextTokens = used }
+            }
             for block in event["message"]?["content"]?.arrayValue ?? [] {
                 switch block["type"]?.stringValue {
                 case "text":
@@ -124,6 +134,9 @@ struct TaskTranscript {
                 text = nil
             }
             rows.append(.result(success: success, text: text, costUsd: cost, seconds: seconds))
+            if let windows = event["modelUsage"]?.objectValue?.values.compactMap({ $0["contextWindow"]?.intValue }), let window = windows.max() {
+                contextWindow = window
+            }
         default:
             break
         }

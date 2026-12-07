@@ -80,6 +80,9 @@ enum OpenAIAdapter {
                     parts.append(["type": "text", "text": block["text"] ?? ""])
                 case "image":
                     if let part = imagePart(block) { parts.append(part) }
+                case "document":
+                    // Chat Completions has no common PDF input; say it was left out.
+                    parts.append(["type": "text", "text": .string("[PDF \(block["title"]?.stringValue ?? "") not sent: this endpoint takes no PDFs]")])
                 case "tool_result":
                     let (text, _) = TaskTranscript.flatten(block["content"])
                     let images = (block["content"]?.arrayValue ?? []).filter { $0["type"]?.stringValue == "image" }.compactMap(imagePart)
