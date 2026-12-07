@@ -7,7 +7,17 @@ import WebKit
 /// logins here are separate from Safari's (they persist in the app).
 @MainActor
 final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
-    private(set) var webView: WKWebView!
+    /// Made on first use (a page opens, or the assistant needs one), so the Browser
+    /// tab shows its top bar without building a web view first.
+    private var existingWebView: WKWebView?
+    var webView: WKWebView {
+        if let existingWebView { return existingWebView }
+        let view = makeWebView()
+        existingWebView = view
+        return view
+    }
+    /// True once a page has been opened. Until then the Browser tab shows only its welcome text.
+    @Published private(set) var hasPage = false
     @Published private(set) var url: URL?
     @Published private(set) var title = ""
     @Published private(set) var isLoading = false
@@ -35,7 +45,6 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
     override init() {
         blocksAds = UserDefaults.standard.object(forKey: Self.blockAdsKey) as? Bool ?? true
         super.init()
-        webView = makeWebView()
         compileAdRules()
     }
 
@@ -57,12 +66,15 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
     /// Switches incognito on or off. Switching swaps in a new web view, so the open page closes.
     func setPrivate(_ on: Bool) {
         guard on != isPrivate else { return }
-        webView.stopLoading()
-        webView.navigationDelegate = nil
-        webView.uiDelegate = nil
-        webView.removeFromSuperview()
+        if let old = existingWebView {
+            old.stopLoading()
+            old.navigationDelegate = nil
+            old.uiDelegate = nil
+            old.removeFromSuperview()
+        }
+        existingWebView = nil
         isPrivate = on
-        webView = makeWebView()
+        hasPage = false
         resumeWaiters()
         refreshState()
     }
@@ -108,7 +120,7 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
 
     /// Rules are off while a human-check page is showing, so nothing it loads gets blocked.
     private func syncAdRules() {
-        let controller = webView.configuration.userContentController
+        guard let controller = existingWebView?.configuration.userContentController else { return }
         controller.removeAllContentRuleLists()
         if blocksAds, !needsHumanCheck, let adRules { controller.add(adRules) }
     }
@@ -128,18 +140,20 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
             components.queryItems = [URLQueryItem(name: "q", value: trimmed)]
             target = components.url
         }
-        if let target { webView.load(URLRequest(url: target)) }
+        guard let target else { return }
+        hasPage = true
+        webView.load(URLRequest(url: target))
     }
 
-    func goBack() { if webView.canGoBack { webView.goBack() } }
-    func reload() { webView.reload() }
-    func stopLoading() { webView.stopLoading() }
+    func goBack() { if existingWebView?.canGoBack == true { existingWebView?.goBack() } }
+    func reload() { existingWebView?.reload() }
+    func stopLoading() { existingWebView?.stopLoading() }
 
     /// Waits until the page stops loading, or `timeout` seconds pass.
     func settle(timeout: Double = 8) async {
         // Give a click or submit a moment to start a navigation.
         try? await Task.sleep(nanoseconds: 400_000_000)
-        guard webView.isLoading else { return }
+        guard existingWebView?.isLoading == true else { return }
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
                 await withCheckedContinuation { self.loadWaiters.append($0) }
@@ -168,8 +182,9 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
     /// A JPEG of what's on screen, base64, at most `width` points wide.
     func screenshot(width: CGFloat = 800) async -> String? {
         let config = WKSnapshotConfiguration()
-        config.snapshotWidth = NSNumber(value: Double(min(width, max(1, webView.bounds.width))))
-        guard webView.bounds.width > 0, let image = try? await webView.takeSnapshot(configuration: config) else { return nil }
+        guard let webView = existingWebView, webView.bounds.width > 0 else { return nil }
+        config.snapshotWidth = NSNumber(value: Double(min(width, webView.bounds.width)))
+        guard let image = try? await webView.takeSnapshot(configuration: config) else { return nil }
         return image.jpegData(compressionQuality: 0.6)?.base64EncodedString()
     }
 
@@ -203,6 +218,10 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     private func refreshState() {
+        guard let webView = existingWebView else {
+            url = nil; title = ""; isLoading = false; canGoBack = false; needsHumanCheck = false
+            return
+        }
         url = webView.url
         title = webView.title ?? ""
         isLoading = webView.isLoading
@@ -216,28 +235,23 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate,
     }
 }
 
-/// Hosts the shared WKWebView in SwiftUI. SwiftUI owns the container; the web
-/// view moves into whichever container is on screen, so it's never handed to
-/// SwiftUI directly (which can crash if SwiftUI rebuilds the view).
+/// Hosts the shared WKWebView in SwiftUI. The web view goes into the container
+/// once, when the container is made; it's never moved during a layout update.
+/// Switching incognito makes a new web view; the caller keys this host on
+/// `isPrivate` with `.id`, so SwiftUI makes a fresh container for it.
 struct WebViewHost: UIViewRepresentable {
     let controller: BrowserController
 
     func makeUIView(context _: Context) -> UIView {
         let container = UIView()
         container.backgroundColor = .clear
-        attach(to: container)
-        return container
-    }
-
-    func updateUIView(_ container: UIView, context _: Context) {
-        if controller.webView.superview !== container { attach(to: container) }
-    }
-
-    private func attach(to container: UIView) {
-        let webView: WKWebView = controller.webView
+        let webView = controller.webView
         webView.removeFromSuperview()
         webView.frame = container.bounds
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         container.addSubview(webView)
+        return container
     }
+
+    func updateUIView(_: UIView, context _: Context) {}
 }
