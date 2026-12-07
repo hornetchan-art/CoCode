@@ -40,12 +40,15 @@ struct TaskAttachment: Identifiable {
             throw SSHError.remote(L.t("\(url.lastPathComponent) 太大了（上限 20 MB）。", "\(url.lastPathComponent) is too large (20 MB at most)."))
         }
         let ext = url.pathExtension.lowercased()
-        if ["jpg", "jpeg", "heic", "heif", "png"].contains(ext), let image = UIImage(data: data),
-           let photo = TaskAttachment(image: image, name: url.deletingPathExtension().lastPathComponent + ".jpg"),
-           photo.data.count < data.count {
+        if ["jpg", "jpeg", "heic", "heif", "png"].contains(ext), let image = UIImage(data: data) {
             // Photos from Files get the same downscale and JPEG as ones from the library.
-            self = photo
-            return
+            let resized = Self.downscaled(image)
+            if let jpeg = resized.jpegData(compressionQuality: 0.8), jpeg.count < data.count {
+                name = url.deletingPathExtension().lastPathComponent + ".jpg"
+                self.data = jpeg
+                thumbnail = resized
+                return
+            }
         }
         name = url.lastPathComponent
         self.data = data
