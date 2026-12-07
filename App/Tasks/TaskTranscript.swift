@@ -41,6 +41,9 @@ struct TaskTranscript {
     private(set) var todos: [Todo] = []
     /// Tokens in the main agent's latest request (input plus cache), i.e. how full its context is.
     private(set) var contextTokens = 0
+    /// Whether assistant events carry real usage. Some gateways report 0 there; then
+    /// `contextTokens` is estimated from each result's totals instead.
+    private var hasMessageUsage = false
     /// The model's context window, from the latest result event's `modelUsage`.
     private(set) var contextWindow: Int?
 
@@ -81,7 +84,10 @@ struct TaskTranscript {
             if event["parent_tool_use_id"]?.stringValue == nil, let usage = event["message"]?["usage"] {
                 let used = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
                     .compactMap { usage[$0]?.intValue }.reduce(0, +)
-                if used > 0 { contextTokens = used }
+                if used > 0 {
+                    contextTokens = used
+                    hasMessageUsage = true
+                }
             }
             for block in event["message"]?["content"]?.arrayValue ?? [] {
                 switch block["type"]?.stringValue {
@@ -134,12 +140,27 @@ struct TaskTranscript {
                 text = nil
             }
             rows.append(.result(success: success, text: text, costUsd: cost, seconds: seconds))
+            if !hasMessageUsage { estimateContext(from: event) }
             if let windows = event["modelUsage"]?.objectValue?.values.compactMap({ $0["contextWindow"]?.intValue }), let window = windows.max() {
                 contextWindow = window
             }
         default:
             break
         }
+    }
+
+    /// A result's usage is the sum over its `num_turns` requests, and each request
+    /// resends the whole context, so the sum is roughly n × (first + last) / 2.
+    /// The first request is about where the previous turn ended, which gives the last.
+    private mutating func estimateContext(from result: JSONValue) {
+        guard let usage = result["usage"] else { return }
+        let total = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+            .compactMap { usage[$0]?.intValue }.reduce(0, +)
+        let requests = max(1, result["num_turns"]?.intValue ?? 1)
+        guard total > 0 else { return }
+        let average = total / requests
+        let start = contextTokens > 0 ? contextTokens : average
+        contextTokens = max(average, 2 * average - start)
     }
 
     /// Tool results are a string or a list of text/image blocks.

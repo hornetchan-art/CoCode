@@ -16,11 +16,7 @@ struct MarkdownText: View {
             ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
                 switch part {
                 case let .prose(text):
-                    Text(Self.attributed(text))
-                        .font(Theme.text(15.5))
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    SelectableText(markdown: text)
                 case let .code(language, body):
                     CodeBlock(language: language, code: body)
                 }
@@ -89,9 +85,7 @@ struct CodeBlock: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(Theme.mono(13))
-                    .textSelection(.enabled)
+                SelectableText(code, size: 13, mono: true)
                     .padding(.horizontal, 10)
                     .padding(.bottom, 10)
             }

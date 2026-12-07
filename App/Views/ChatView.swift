@@ -119,7 +119,7 @@ struct ChatView: View {
                     }
                     ForEach(files, id: \.self) { Label($0, systemImage: "paperclip").font(Theme.text(12.5)) }
                     if !text.isEmpty {
-                        Text(text).font(Theme.text(15.5)).textSelection(.enabled)
+                        SelectableText(text, color: Theme.page)
                     }
                 }
                 .foregroundStyle(Theme.page)
@@ -305,11 +305,7 @@ struct ToolRow: View {
             .buttonStyle(.plain)
             if let image { Base64Image(data: image, maxHeight: open ? 400 : 120) }
             if open, let result, !result.isEmpty {
-                Text(String(result.prefix(4000)))
-                    .font(Theme.mono(11.5))
-                    .foregroundStyle(isError ? Theme.pink : Theme.haze)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                SelectableText(String(result.prefix(4000)), size: 11.5, mono: true, color: isError ? Theme.pink : Theme.haze)
                 Button(L.t("打开", "Open"), action: onOpen).buttonStyle(PillButtonStyle())
             }
         }

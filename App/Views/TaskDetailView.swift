@@ -170,7 +170,7 @@ struct TaskDetailView: View {
                 HStack {
                     Spacer(minLength: 40)
                     VStack(alignment: .leading, spacing: 4) {
-                        if !text.isEmpty { Text(text).font(Theme.text(15)) }
+                        if !text.isEmpty { SelectableText(text, size: 15, color: Theme.page) }
                         let photos = files.filter(RemoteImageThumb.isImage)
                         if !photos.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -192,7 +192,7 @@ struct TaskDetailView: View {
             MarkdownText(text: text)
         case let .thinking(text):
             DisclosureGroup(L.t("思考过程", "Thinking")) {
-                Text(text).font(Theme.text(13)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                SelectableText(text, size: 13, color: Theme.haze).frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(Theme.text(13)).tint(Theme.haze)
         case let .tool(call):
@@ -214,7 +214,7 @@ struct TaskDetailView: View {
         case let .info(text):
             Text(text).font(Theme.text(12)).foregroundStyle(Theme.haze)
         case let .error(text):
-            Text(text).font(Theme.mono(12)).foregroundStyle(Theme.pink).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            SelectableText(text, size: 12, mono: true, color: Theme.pink)
         }
     }
 
