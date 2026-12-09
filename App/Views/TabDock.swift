@@ -78,16 +78,15 @@ struct TabDock<Above: View, Composer: View>: View {
             }
         }
         .padding(inset)
-        // A translucent glass-like surface without Material. UIKit's live blur can crash
-        // when this dock is composited over the browser's WKWebView.
+        // Keep the live system blur except over WKWebView, where UIKit can crash
+        // while compositing the blur. The browser gets the same dark tint without blur.
         .background {
-            shape.fill(Theme.deep.opacity(0.92))
-                .overlay {
-                    shape.fill(
-                        LinearGradient(colors: [Theme.ink.opacity(0.10), .clear],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
-                }
+            if selection.wrappedValue == .browser {
+                shape.fill(Theme.deep.opacity(0.92))
+            } else {
+                shape.fill(.ultraThinMaterial)
+                    .overlay(shape.fill(Theme.deep.opacity(0.5)))
+            }
         }
         .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
         .padding(.horizontal, 12)
