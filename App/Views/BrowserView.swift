@@ -8,6 +8,14 @@ struct BrowserView: View {
     @FocusState private var editing: Bool
 
     var body: some View {
+        // In a NavigationStack like the other pages, so the hidden tab bar (tabDock) applies the same way.
+        NavigationStack {
+            page.toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    /// The top bar comes first; the web view is only made once a page is opened.
+    private var page: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button { browser.goBack() } label: { Image(systemName: "chevron.left") }
@@ -36,8 +44,9 @@ struct BrowserView: View {
             .background(Theme.deep)
 
             ZStack(alignment: .bottom) {
-                WebViewHost(controller: browser)
-                if browser.url == nil {
+                if browser.hasPage {
+                    WebViewHost(controller: browser).id(browser.isPrivate)
+                } else {
                     VStack(alignment: .leading, spacing: 10) {
                         DotGlobe()
                             .frame(width: 200, height: 200)
