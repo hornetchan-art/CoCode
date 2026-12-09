@@ -78,10 +78,16 @@ struct TabDock<Above: View, Composer: View>: View {
             }
         }
         .padding(inset)
-        // Frosted glass: blurs the scrolled content behind it, with a dark tint for contrast.
+        // A translucent glass-like surface without Material. UIKit's live blur can crash
+        // when this dock is composited over the browser's WKWebView.
         .background {
-            shape.fill(.ultraThinMaterial)
-                .overlay(shape.fill(Theme.deep.opacity(0.5)))
+            shape.fill(Theme.deep.opacity(0.92))
+                .overlay {
+                    shape.fill(
+                        LinearGradient(colors: [Theme.ink.opacity(0.10), .clear],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                    )
+                }
         }
         .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
         .padding(.horizontal, 12)
