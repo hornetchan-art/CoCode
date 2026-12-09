@@ -68,8 +68,6 @@ struct TabDock<Above: View, Composer: View>: View {
             box
         }
         .padding(.top, 6)
-        // Opaque, so scrolled content doesn't show through around the box or behind `above`.
-        .background(Theme.page.ignoresSafeArea(edges: .bottom))
     }
 
     private var box: some View {
@@ -80,7 +78,11 @@ struct TabDock<Above: View, Composer: View>: View {
             }
         }
         .padding(inset)
-        .background(shape.fill(Theme.deep))
+        // Frosted glass: blurs the scrolled content behind it, with a dark tint for contrast.
+        .background {
+            shape.fill(.ultraThinMaterial)
+                .overlay(shape.fill(Theme.deep.opacity(0.5)))
+        }
         .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
         .padding(.horizontal, 12)
         .padding(.bottom, 6)

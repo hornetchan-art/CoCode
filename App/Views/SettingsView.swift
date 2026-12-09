@@ -662,7 +662,7 @@ struct ServerEditor: View {
         if chat.models.isEmpty { await chat.loadModels() }
         let base = AnthropicClient.normalize(UserDefaults.standard.string(forKey: AnthropicClient.baseURLKey)).absoluteString
         let typed = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let preferred = typed.isEmpty ? (chat.model.lowercased().contains("claude") ? chat.model : nil) : typed
+        let preferred = typed.isEmpty ? chat.model : typed
         var env = ClaudeCodeModels.env(available: chat.models.map(\.id), main: preferred)
         env["ANTHROPIC_BASE_URL"] = base == "https://api.anthropic.com" ? "" : base
         env["ANTHROPIC_API_KEY"] = key
