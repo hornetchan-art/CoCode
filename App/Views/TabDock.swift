@@ -35,10 +35,19 @@ extension View {
     }
 }
 
+/// Dock settings, kept outside the generic `TabDock` so Settings can name them.
+enum DockSettings {
+    /// UserDefaults key: whether the browser page's dock uses live blur.
+    static let browserBlurKey = "dockBlurOverBrowser"
+}
+
 /// The tab row, drawn inside the same rounded box as the screen's composer.
 struct TabDock<Above: View, Composer: View>: View {
     @Environment(\.tabSelection) private var selection
     @EnvironmentObject private var tasks: TaskCenter
+    /// Settings → Browser. Live blur over the web view once crashed UIKit; this turns it off
+    /// there without a new build if it ever does again.
+    @AppStorage(DockSettings.browserBlurKey) private var blurOverBrowser = true
     let above: Above
     let composer: Composer
 
@@ -80,8 +89,12 @@ struct TabDock<Above: View, Composer: View>: View {
         .padding(inset)
         // Live frosted glass over the page, with a dark tint for contrast.
         .background {
-            shape.fill(.ultraThinMaterial)
-                .overlay(shape.fill(Theme.deep.opacity(0.5)))
+            if selection.wrappedValue == .browser && !blurOverBrowser {
+                shape.fill(Theme.deep.opacity(0.94))
+            } else {
+                shape.fill(.ultraThinMaterial)
+                    .overlay(shape.fill(Theme.deep.opacity(0.5)))
+            }
         }
         .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
         .padding(.horizontal, 12)

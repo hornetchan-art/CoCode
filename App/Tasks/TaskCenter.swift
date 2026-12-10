@@ -228,6 +228,7 @@ final class TaskCenter: ObservableObject {
         do {
             try await ensureScripts(server, runner)
             tasks = try await runner.list()
+            TaskNotifier.remember(tasks)
             lastError = nil
             await recordHostKey(for: server)
         } catch {

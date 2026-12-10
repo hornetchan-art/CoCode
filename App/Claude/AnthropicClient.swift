@@ -129,7 +129,8 @@ struct AnthropicClient {
             }
         }
         if let error = message.error { throw AnthropicError.api(error) }
-        return AssistantTurn(content: message.content, stopReason: message.stopReason)
+        return AssistantTurn(content: message.content, stopReason: message.stopReason,
+                             inputTokens: message.inputTokens, outputTokens: message.outputTokens)
     }
 
     /// One turn through /v1/chat/completions, for GPT, Gemini, DeepSeek and the like.

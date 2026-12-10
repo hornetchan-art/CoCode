@@ -6,6 +6,9 @@ import Foundation
 struct AssistantTurn {
     var content: [JSONValue]
     var stopReason: String?
+    /// What the endpoint reported for this turn; 0 when it didn't say.
+    var inputTokens = 0
+    var outputTokens = 0
 
     var toolUses: [JSONValue] { content.filter { $0["type"]?.stringValue == "tool_use" } }
 }
@@ -128,6 +131,9 @@ struct ChatCompletionStream {
     private var calls: [Int: (id: String, name: String, arguments: String)] = [:]
     private(set) var finishReason: String?
     private(set) var error: String?
+    /// From a `usage` object, which some endpoints add to the last chunk.
+    private(set) var inputTokens = 0
+    private(set) var outputTokens = 0
 
     mutating func handle(_ payload: String) -> Update? {
         if payload.trimmingCharacters(in: .whitespaces) == "[DONE]" { return .finished }
@@ -135,6 +141,10 @@ struct ChatCompletionStream {
         if let message = event["error"]?["message"]?.stringValue ?? event["error"]?.stringValue {
             error = message
             return .finished
+        }
+        if let usage = event["usage"], usage != .null {
+            inputTokens = usage["prompt_tokens"]?.intValue ?? inputTokens
+            outputTokens = usage["completion_tokens"]?.intValue ?? outputTokens
         }
         guard let choice = event["choices"]?.arrayValue?.first else { return nil }
         if let reason = choice["finish_reason"]?.stringValue { finishReason = reason }
@@ -165,7 +175,8 @@ struct ChatCompletionStream {
             content.append(["type": "tool_use", "id": .string(id), "name": .string(call.name), "input": input])
         }
         let hasTools = content.contains { $0["type"]?.stringValue == "tool_use" }
-        return AssistantTurn(content: content, stopReason: hasTools ? "tool_use" : (finishReason == "length" ? "max_tokens" : "end_turn"))
+        return AssistantTurn(content: content, stopReason: hasTools ? "tool_use" : (finishReason == "length" ? "max_tokens" : "end_turn"),
+                             inputTokens: inputTokens, outputTokens: outputTokens)
     }
 }
 

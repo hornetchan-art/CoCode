@@ -14,6 +14,7 @@ struct CoCodeApp: App {
         _browser = StateObject(wrappedValue: browser)
         _tasks = StateObject(wrappedValue: tasks)
         _chat = StateObject(wrappedValue: ChatEngine(browser: browser, tasks: tasks))
+        TaskNotifier.center = tasks
         Self.styleBars()
     }
 
@@ -27,6 +28,8 @@ struct CoCodeApp: App {
                 // Shortcuts reports back through cocode://shortcut/…
                 .onOpenURL { ShortcutBridge.shared.handle($0) }
         }
+        // iOS wakes the app now and then to check VPS tasks (Settings → Notifications).
+        .backgroundTask(.appRefresh(TaskNotifier.refreshID)) { await TaskNotifier.check() }
     }
 
     private static func styleBars() {
@@ -68,7 +71,10 @@ struct RootView: View {
         .onChange(of: phase) { _, now in
             if now == .active { Task { await tasks.refresh() } }
             // Chats are written a moment after each change; don't lose that moment on suspend.
-            if now == .background { chat.flush() }
+            if now == .background {
+                chat.flush()
+                TaskNotifier.schedule()
+            }
         }
         .onAppear { KeyboardDismiss.shared.install() }
         .task {

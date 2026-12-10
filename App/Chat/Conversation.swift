@@ -15,6 +15,9 @@ struct Conversation: Codable, Identifiable, Hashable {
     /// The model picked for this chat; nil uses the one in Settings. `model` above is
     /// an older field that was written but never used, so it's left alone.
     var modelOverride: String?
+    /// Tokens the endpoint reported for this chat, summed over every request.
+    var inputTokens = 0
+    var outputTokens = 0
 
     init() {}
 
@@ -31,6 +34,76 @@ struct Conversation: Codable, Identifiable, Hashable {
         // A bot that can't be read only drops the bot, not the whole chat list.
         bot = (try? c.decodeIfPresent(Bot.self, forKey: .bot)) ?? nil
         modelOverride = try c.decodeIfPresent(String.self, forKey: .modelOverride)
+        inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+    }
+
+    /// "Used 340K in · 12K out", or nil before any reply reported usage.
+    var usageText: String? {
+        guard inputTokens + outputTokens > 0 else { return nil }
+        return L.t("已用 输入 \(Self.short(inputTokens)) · 输出 \(Self.short(outputTokens)) tokens",
+                   "Used \(Self.short(inputTokens)) in · \(Self.short(outputTokens)) out tokens")
+    }
+
+    /// 950, 12K, 1.2M.
+    static func short(_ count: Int) -> String {
+        if count >= 1_000_000 { return String(format: "%.1fM", Double(count) / 1_000_000) }
+        if count >= 1000 { return "\(count / 1000)K" }
+        return "\(count)"
+    }
+
+    /// Index of the last message the user typed (not a tool result).
+    var lastUserTurn: Int? {
+        messages.indices.last { index in
+            guard messages[index]["role"]?.stringValue == "user" else { return false }
+            return !(messages[index]["content"]?.arrayValue ?? []).contains { $0["type"]?.stringValue == "tool_result" }
+        }
+    }
+
+    /// Whether any text in the chat (title included) contains `query`, ignoring case.
+    func matches(_ query: String) -> Bool {
+        if title.localizedCaseInsensitiveContains(query) { return true }
+        for message in messages {
+            if let text = message["content"]?.stringValue, text.localizedCaseInsensitiveContains(query) { return true }
+            for block in message["content"]?.arrayValue ?? [] where block["type"]?.stringValue == "text" {
+                if block["text"]?.stringValue?.localizedCaseInsensitiveContains(query) == true { return true }
+            }
+        }
+        return false
+    }
+
+    /// The newest text in the chat, for a one-line preview.
+    var preview: String {
+        for message in messages.reversed() {
+            if let text = message["content"]?.stringValue, !text.isEmpty { return text }
+            if let text = (message["content"]?.arrayValue ?? []).reversed()
+                .compactMap({ $0["type"]?.stringValue == "text" ? $0["text"]?.stringValue : nil })
+                .first(where: { !$0.isEmpty && !$0.hasPrefix(ChatRow.fileTagPrefix) }) { return text }
+        }
+        return ""
+    }
+
+    /// The chat as Markdown, for sharing: what was said, with tool steps as one line each.
+    func markdown() -> String {
+        var parts = ["# \(displayTitle)"]
+        if let bot { parts.append("_\(bot.emoji) \(bot.displayName)_") }
+        for row in ChatRow.rows(for: messages) {
+            switch row {
+            case let .user(_, text, images, files):
+                var lines = ["**" + L.t("我", "Me") + "**"]
+                if !images.isEmpty { lines.append(L.t("[\(images.count) 张图片]", "[\(images.count) image(s)]")) }
+                lines += files.map { "📎 " + $0 }
+                if !text.isEmpty { lines.append(text) }
+                parts.append(lines.joined(separator: "\n\n"))
+            case let .assistant(_, text):
+                parts.append(text)
+            case let .tool(_, _, summary, _, isError, _):
+                parts.append("> " + (isError ? "⚠️ " : "🔧 ") + summary.replacingOccurrences(of: "\n", with: " "))
+            case .marker:
+                break
+            }
+        }
+        return parts.joined(separator: "\n\n")
     }
 
     var displayTitle: String { title.isEmpty ? L.t("新对话", "New chat") : title }

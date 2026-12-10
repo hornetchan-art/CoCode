@@ -123,6 +123,8 @@ struct TaskDetailView: View {
                 Task { try? await tasks.delete(id: watcher.id); dismiss() }
             }
         }
+        .sensoryFeedback(.warning, trigger: watcher.approvals.count) { old, new in new > old }
+        .sensoryFeedback(.success, trigger: active) { old, new in old && !new }
         .onAppear { visible = true; if phase == .active { watcher.start() } }
         .onDisappear { visible = false; watcher.stop() }
         // No polling in the background: each poll is an SSH command, and nobody is watching.

@@ -103,6 +103,116 @@ final class ChatEngine: ObservableObject {
         save()
     }
 
+    /// Renames a chat without moving it to the top of the list.
+    func rename(_ id: UUID, to title: String) {
+        guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
+        conversations[index].title = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        save()
+    }
+
+    // MARK: - Redoing the last turn
+
+    /// Whether the current chat has a message of the user's to answer again or edit.
+    var canRedo: Bool { !busy && current?.lastUserTurn != nil }
+
+    /// Drops the reply to the last user message (tool steps included) and asks again.
+    func regenerate() {
+        guard !busy, let id = currentID, let index = current?.lastUserTurn else { return }
+        mutate(id) { conversation in
+            conversation.messages.removeSubrange((index + 1)...)
+            Self.dropStaleSummary(&conversation)
+        }
+        error = nil
+        busy = true
+        running = Task { await respond(in: id) }
+    }
+
+    /// Takes the last user message and its reply out of the chat and returns what it held,
+    /// so the composer can edit and send it again.
+    func takeBackLastMessage() -> (text: String, images: [UIImage], files: [TaskAttachment])? {
+        guard !busy, let id = currentID, let conversation = current, let index = conversation.lastUserTurn else { return nil }
+        let content = conversation.messages[index]["content"]
+        let blocks = content?.arrayValue ?? (content?.stringValue.map { [["type": "text", "text": .string($0)]] } ?? [])
+        var texts: [String] = []
+        var images: [UIImage] = []
+        var files: [TaskAttachment] = []
+        for block in blocks {
+            switch block["type"]?.stringValue {
+            case "text":
+                let text = block["text"]?.stringValue ?? ""
+                if let file = Self.textFile(from: text) { files.append(file) } else if !text.isEmpty { texts.append(text) }
+            case "image":
+                if let data = block["source"]?["data"]?.stringValue.flatMap({ Data(base64Encoded: $0) }), let image = UIImage(data: data) {
+                    images.append(image)
+                }
+            case "document":
+                if let data = block["source"]?["data"]?.stringValue.flatMap({ Data(base64Encoded: $0) }) {
+                    files.append(TaskAttachment(name: block["title"]?.stringValue ?? "document.pdf", data: data))
+                }
+            default:
+                break
+            }
+        }
+        mutate(id) { conversation in
+            conversation.messages.removeSubrange(index...)
+            Self.dropStaleSummary(&conversation)
+        }
+        error = nil
+        return (texts.joined(separator: "\n"), images, files)
+    }
+
+    /// A summary of messages that were removed no longer applies.
+    private static func dropStaleSummary(_ conversation: inout Conversation) {
+        if conversation.summaryUpTo > conversation.messages.count {
+            conversation.summary = nil
+            conversation.summaryUpTo = 0
+        }
+    }
+
+    /// A text file inlined by `fileBlock`, back as an attachment.
+    private static func textFile(from text: String) -> TaskAttachment? {
+        guard text.hasPrefix(ChatRow.fileTagPrefix), text.hasSuffix("\n</file>") else { return nil }
+        let afterPrefix = text.dropFirst(ChatRow.fileTagPrefix.count)
+        guard let close = afterPrefix.range(of: "\">\n") else { return nil }
+        let name = String(afterPrefix[..<close.lowerBound])
+        let body = afterPrefix[close.upperBound...].dropLast("\n</file>".count)
+        return TaskAttachment(name: name, data: Data(body.utf8))
+    }
+
+    // MARK: - Backup
+
+    /// Every chat and bot, for saving as a file and restoring on another phone.
+    struct Backup: Codable {
+        var app = "CoCode"
+        var version = 1
+        var exported = Date()
+        var conversations: [Conversation]
+        var bots: [Bot]
+    }
+
+    func backup() -> Backup {
+        flush()
+        return Backup(conversations: conversations, bots: bots)
+    }
+
+    /// Adds chats and bots from a backup. Ones already here (same id) are kept as they are.
+    /// Returns how many chats and bots were added.
+    func restore(_ data: Data) throws -> (chats: Int, bots: Int) {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let backup = try? decoder.decode(Backup.self, from: data), backup.app == "CoCode" else {
+            throw AnthropicError.api(L.t("这不是 CoCode 的备份文件。", "This isn't a CoCode backup file."))
+        }
+        let haveChats = Set(conversations.map(\.id))
+        let newChats = backup.conversations.filter { !haveChats.contains($0.id) }
+        let haveBots = Set(bots.map(\.id))
+        let newBots = backup.bots.filter { !haveBots.contains($0.id) }
+        conversations = (conversations + newChats).sorted { $0.updated > $1.updated }
+        bots += newBots
+        save()
+        return (newChats.count, newBots.count)
+    }
+
     func loadModels() async {
         guard let client = AnthropicClient() else { return }
         do {
@@ -180,7 +290,12 @@ final class ChatEngine: ObservableObject {
             let text = turn.content.compactMap { $0["text"]?.stringValue }.joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return false }
-            mutate(id) { $0.summary = text; $0.summaryUpTo = cut }
+            mutate(id) {
+                $0.summary = text
+                $0.summaryUpTo = cut
+                $0.inputTokens += turn.inputTokens
+                $0.outputTokens += turn.outputTokens
+            }
             return true
         } catch {
             // Not fatal: the turn still goes out, just longer.
@@ -301,8 +416,10 @@ final class ChatEngine: ObservableObject {
                 return
             }
             let content = reply.content
-            if !content.isEmpty {
-                mutate(id) { $0.messages.append(["role": "assistant", "content": .array(content)]) }
+            mutate(id) { conversation in
+                if !content.isEmpty { conversation.messages.append(["role": "assistant", "content": .array(content)]) }
+                conversation.inputTokens += reply.inputTokens
+                conversation.outputTokens += reply.outputTokens
             }
             stream.clear()
             guard !reply.toolUses.isEmpty else { return }
