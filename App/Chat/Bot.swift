@@ -93,6 +93,8 @@ struct Bot: Codable, Identifiable, Hashable {
         bot.id = UUID()
         bot.name = String(bot.name.prefix(60))
         bot.emoji = bot.emoji.first.map(String.init) ?? "🤖"
+        // The editor offers 0–1; a link can't set more.
+        bot.temperature = bot.temperature.map { min(1, max(0, $0)) }
         return bot
     }
 

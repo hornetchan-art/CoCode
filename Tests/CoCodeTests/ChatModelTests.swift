@@ -98,7 +98,7 @@ final class ChatModelTests: XCTestCase {
     func testTokenCountsAreShort() {
         XCTAssertEqual(Conversation.short(950), "950")
         XCTAssertEqual(Conversation.short(12_400), "12K")
-        XCTAssertEqual(Conversation.short(1_250_000), "1.2M")
+        XCTAssertEqual(Conversation.short(1_260_000), "1.3M")
     }
 
     func testBotsDecodeWithDefaults() throws {

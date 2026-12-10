@@ -59,8 +59,7 @@ final class ChatEngine: ObservableObject {
         self.tasks = tasks
         model = UserDefaults.standard.string(forKey: "chatModel") ?? ""
         bots = Persistence.load([Bot].self, from: "bots.json") ?? Bot.presets
-        conversations = (Persistence.load([Conversation].self, from: "conversations.json") ?? [])
-            .sorted { $0.updated > $1.updated }
+        conversations = ConversationStore().load().sorted { $0.updated > $1.updated }
         currentID = conversations.first?.id
         refreshCurrent()
     }
@@ -99,7 +98,11 @@ final class ChatEngine: ObservableObject {
             if let id { model = id }
             return
         }
-        mutate(current.id) { $0.modelOverride = id }
+        // The first model picked also becomes the default (when the model list couldn't load,
+        // there is none yet), so new chats don't start without one.
+        if let id, model.isEmpty { model = id }
+        // Picking the default itself means following it, also when it changes later.
+        mutate(current.id) { $0.modelOverride = id == model ? nil : id }
     }
 
     /// Handles cocode://bot links; returns false for other links.
@@ -119,6 +122,8 @@ final class ChatEngine: ObservableObject {
     func delete(_ id: UUID) {
         conversations.removeAll { $0.id == id }
         if currentID == id { currentID = conversations.first?.id }
+        dirty.remove(id)
+        removed.insert(id)
         save()
     }
 
@@ -126,7 +131,7 @@ final class ChatEngine: ObservableObject {
     func rename(_ id: UUID, to title: String) {
         guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
         conversations[index].title = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
-        save()
+        save(changed: id)
     }
 
     // MARK: - Redoing the last turn
@@ -232,6 +237,7 @@ final class ChatEngine: ObservableObject {
         let newBots = backup.bots.filter { !haveBots.contains($0.id) }
         conversations = (conversations + newChats).sorted { $0.updated > $1.updated }
         bots += newBots
+        dirty.formUnion(newChats.map(\.id))
         save()
         return (newChats.count, newBots.count)
     }
@@ -494,12 +500,13 @@ final class ChatEngine: ObservableObject {
         guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
         change(&conversations[index])
         conversations[index].updated = Date()
-        save()
+        save(changed: id)
     }
 
-    /// Refreshes what the screen shows now and writes the file at most 0.4 s after the
-    /// first change, so the several changes of one tool round become one write.
-    private func save() {
+    /// Refreshes what the screen shows now and writes the changed chats at most 0.4 s after
+    /// the first change, so the several changes of one tool round become one write.
+    private func save(changed id: UUID? = nil) {
+        if let id { dirty.insert(id) }
         refreshCurrent()
         guard writing == nil else { return }
         writing = Task { [weak self] in
@@ -510,27 +517,43 @@ final class ChatEngine: ObservableObject {
     }
 
     private var writing: Task<Void, Never>?
-    /// One queue, so writes land in order. The encode and write of every chat (images
-    /// included) run here instead of on the main thread.
+    /// Chats changed or deleted since the last write. Each chat is its own file
+    /// (ConversationStore), so only these are written.
+    private var dirty: Set<UUID> = []
+    private var removed: Set<UUID> = []
+    /// One queue, so writes land in order. Encoding chats (images included) and writing
+    /// them run here instead of on the main thread.
     private static let writer = DispatchQueue(label: "CoCode.conversations", qos: .utility)
 
     private func writeSoon() {
         writing = nil
-        let snapshot = conversations
-        Self.writer.async { Persistence.save(snapshot, to: "conversations.json") }
+        let (changed, gone) = takePending()
+        guard !changed.isEmpty || !gone.isEmpty else { return }
+        Self.writer.async { Self.write(changed, removing: gone) }
+    }
+
+    private func takePending() -> ([Conversation], Set<UUID>) {
+        let changed = conversations.filter { dirty.contains($0.id) }
+        // A chat deleted and then restored from a backup before the write is kept.
+        let gone = removed.subtracting(changed.map(\.id))
+        dirty = []
+        removed = []
+        return (changed, gone)
+    }
+
+    private nonisolated static func write(_ changed: [Conversation], removing gone: Set<UUID>) {
+        let store = ConversationStore()
+        for conversation in changed { store.write(conversation) }
+        for id in gone { store.remove(id) }
     }
 
     /// Writes pending changes before the app is suspended; waits until they're on disk,
     /// including a write that was already queued.
     func flush() {
-        guard let pending = writing else {
-            Self.writer.sync {}
-            return
-        }
-        pending.cancel()
+        writing?.cancel()
         writing = nil
-        let snapshot = conversations
-        Self.writer.sync { Persistence.save(snapshot, to: "conversations.json") }
+        let (changed, gone) = takePending()
+        Self.writer.sync { Self.write(changed, removing: gone) }
     }
 
     private func refreshCurrent() {
