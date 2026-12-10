@@ -34,7 +34,6 @@ struct ConversationList: View {
                         row(conversation)
                     }
                     .buttonStyle(.plain)
-                    .disabled(chat.busy && conversation.id != chat.currentID)
                     .listRowBackground(conversation.id == chat.currentID ? Theme.wash : Color.clear)
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) { chat.delete(conversation.id) } label: {

@@ -5,6 +5,7 @@ struct BotList: View {
     @EnvironmentObject private var chat: ChatEngine
     @Environment(\.dismiss) private var dismiss
     @State private var editing: Bot?
+    @State private var sharing: SharedText?
 
     var body: some View {
         NavigationStack {
@@ -24,6 +25,19 @@ struct BotList: View {
                     }
                     .buttonStyle(.plain)
                     .listRowBackground(Color.clear)
+                    .contextMenu {
+                        Button { sharing = SharedText(text: bot.shareLink) } label: {
+                            Label(L.t("分享链接", "Share link"), systemImage: "link")
+                        }
+                        Button {
+                            var copy = bot
+                            copy.id = UUID()
+                            copy.name += L.t(" 副本", " copy")
+                            chat.bots.append(copy)
+                        } label: {
+                            Label(L.t("复制一份", "Duplicate"), systemImage: "plus.square.on.square")
+                        }
+                    }
                 }
                 .onDelete { chat.bots.remove(atOffsets: $0) }
                 .onMove { chat.bots.move(fromOffsets: $0, toOffset: $1) }
@@ -33,8 +47,8 @@ struct BotList: View {
                         .disabled(Bot.presets.allSatisfy { preset in chat.bots.contains { $0.id == preset.id } })
                         .listRowBackground(Color.clear)
                 } footer: {
-                    Text(L.t("新对话会复制 Bot 的设置，之后改或删 Bot 不影响已经开始的对话。向左滑删除，按住拖动排序。",
-                             "A new chat copies the bot's settings, so editing or deleting a bot doesn't change chats already started. Swipe left to delete; hold and drag to reorder."))
+                    Text(L.t("新对话会复制 Bot 的设置，之后改或删 Bot 不影响已经开始的对话。向左滑删除，点“编辑”排序，长按可以分享链接或复制一份。别人点你分享的链接，会先看到完整设置再决定要不要添加。",
+                             "A new chat copies the bot's settings, so editing or deleting a bot doesn't change chats already started. Swipe left to delete, tap Edit to reorder, touch and hold to share a link or duplicate. Someone opening your link sees the full settings before adding it."))
                         .font(Theme.text(12)).foregroundStyle(Theme.haze)
                 }
             }
@@ -50,7 +64,10 @@ struct BotList: View {
                     Button { editing = Bot(name: "", emoji: "🤖") } label: { Image(systemName: "plus") }
                         .accessibilityLabel(L.t("新建 Bot", "New bot"))
                 }
+                // Reordering is in edit mode, so it doesn't fight the touch-and-hold menu.
+                ToolbarItem(placement: .topBarTrailing) { EditButton() }
             }
+            .sheet(item: $sharing) { shared in ActivityView(items: [shared.text]) }
             .sheet(item: $editing) { bot in
                 BotForm(bot: bot) { saved in
                     if let index = chat.bots.firstIndex(where: { $0.id == saved.id }) {
@@ -82,10 +99,13 @@ struct BotForm: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: Bot
     @State private var pickingModel = false
+    /// Replaces the bot's name as the title (for a bot shared from a link).
+    let title: String?
     let onSave: (Bot) -> Void
 
-    init(bot: Bot, onSave: @escaping (Bot) -> Void) {
+    init(bot: Bot, title: String? = nil, onSave: @escaping (Bot) -> Void) {
         _draft = State(initialValue: bot)
+        self.title = title
         self.onSave = onSave
     }
 
@@ -150,7 +170,7 @@ struct BotForm: View {
             .scrollDismissesKeyboard(.interactively)
             .pageStyle()
             .foregroundStyle(Theme.ink)
-            .navigationTitle(draft.name.isEmpty ? L.t("新 Bot", "New bot") : draft.name)
+            .navigationTitle(title ?? (draft.name.isEmpty ? L.t("新 Bot", "New bot") : draft.name))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(L.t("取消", "Cancel")) { dismiss() } }

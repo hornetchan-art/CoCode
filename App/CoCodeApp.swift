@@ -25,8 +25,10 @@ struct CoCodeApp: App {
                 .environmentObject(tasks)
                 .environmentObject(chat)
                 .environmentObject(ShortcutBridge.shared)
-                // Shortcuts reports back through cocode://shortcut/…
-                .onOpenURL { ShortcutBridge.shared.handle($0) }
+                // Shortcuts reports back through cocode://shortcut/…; shared bots come as cocode://bot?d=…
+                .onOpenURL { url in
+                    if !ShortcutBridge.shared.handle(url) { _ = chat.open(url) }
+                }
         }
         // iOS wakes the app now and then to check VPS tasks (Settings → Notifications).
         .backgroundTask(.appRefresh(TaskNotifier.refreshID)) { await TaskNotifier.check() }
@@ -77,6 +79,13 @@ struct RootView: View {
             }
         }
         .onAppear { KeyboardDismiss.shared.install() }
+        // A shared bot is shown in full before it's added: its instructions go to the model.
+        .sheet(item: $chat.incomingBot) { bot in
+            BotForm(bot: bot, title: L.t("添加分享的 Bot", "Add a shared bot")) { saved in
+                chat.bots.append(saved)
+                tab = .chat
+            }
+        }
         .task {
             KeyboardDismiss.shared.install()
             await tasks.refresh()

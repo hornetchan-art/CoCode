@@ -40,7 +40,6 @@ enum TaskNotifier {
         schedule()
         guard enabled, let center else { return }
         let seen = UserDefaults.standard.dictionary(forKey: seenKey) as? [String: String] ?? [:]
-        // refresh() records the new statuses itself, so `seen` above is read first.
         await center.refresh()
         guard center.lastError == nil else { return }
         for task in center.tasks {
@@ -61,5 +60,7 @@ enum TaskNotifier {
             let request = UNNotificationRequest(identifier: "task-\(task.id)-\(task.status)", content: content, trigger: nil)
             try? await UNUserNotificationCenter.current().add(request)
         }
+        // The next check reports only what changed after this one.
+        remember(center.tasks)
     }
 }

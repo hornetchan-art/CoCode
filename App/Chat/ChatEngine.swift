@@ -7,7 +7,11 @@ import UIKit
 final class ChatEngine: ObservableObject {
     @Published private(set) var conversations: [Conversation] = []
     @Published var currentID: UUID? {
-        didSet { refreshCurrent() }
+        didSet {
+            // "Continue" belongs to the chat that stopped.
+            if oldValue != currentID { stoppedEarly = false }
+            refreshCurrent()
+        }
     }
     /// The reply as it streams in. Kept out of this object's own @Published values, so a
     /// token only redraws the row that shows it, not every screen that watches the engine.
@@ -15,10 +19,15 @@ final class ChatEngine: ObservableObject {
     /// Rows for the current chat, rebuilt when its messages change rather than on every redraw.
     @Published private(set) var currentRows: [ChatRow] = []
     @Published private(set) var busy = false
+    /// The chat a reply is being written for. The user can open other chats meanwhile;
+    /// the streamed text and status show only in this one.
+    @Published private(set) var respondingID: UUID?
     @Published private(set) var compacting = false
     /// Estimated tokens the current chat sends, refreshed when it changes.
     @Published private(set) var contextTokens = 0
     @Published var error: String?
+    /// The last reply stopped before it was done (cut off, or too many steps); "Continue" picks it up.
+    @Published private(set) var stoppedEarly = false
     /// A step waiting for the user's OK.
     @Published private(set) var pendingApproval: ApprovalPrompt?
     @Published private(set) var models: [AnthropicClient.Model] = []
@@ -28,6 +37,8 @@ final class ChatEngine: ObservableObject {
     @Published var model: String {
         didSet { UserDefaults.standard.set(model, forKey: "chatModel") }
     }
+    /// A bot from a share link, waiting for the user to look at it and add it.
+    @Published var incomingBot: Bot?
     /// Chat presets, in the order shown. Saved whenever they change.
     @Published var bots: [Bot] {
         didSet { Persistence.save(bots, to: "bots.json") }
@@ -91,6 +102,14 @@ final class ChatEngine: ObservableObject {
         mutate(current.id) { $0.modelOverride = id }
     }
 
+    /// Handles cocode://bot links; returns false for other links.
+    func open(_ url: URL) -> Bool {
+        guard url.host == "bot" else { return false }
+        incomingBot = Bot.from(link: url)
+        if incomingBot == nil { error = L.t("这个 Bot 链接打不开，可能不完整。", "This bot link couldn't be read; it may be incomplete.") }
+        return true
+    }
+
     /// Puts back built-in presets the user deleted, keeping their own bots and edits.
     func restorePresets() {
         let missing = Bot.presets.filter { preset in !bots.contains { $0.id == preset.id } }
@@ -147,7 +166,10 @@ final class ChatEngine: ObservableObject {
                 }
             case "document":
                 if let data = block["source"]?["data"]?.stringValue.flatMap({ Data(base64Encoded: $0) }) {
-                    files.append(TaskAttachment(name: block["title"]?.stringValue ?? "document.pdf", data: data))
+                    // The name decides how it's sent again (isPDF), so it must end in .pdf.
+                    var name = block["title"]?.stringValue ?? "document.pdf"
+                    if !name.lowercased().hasSuffix(".pdf") { name += ".pdf" }
+                    files.append(TaskAttachment(name: name, data: data))
                 }
             default:
                 break
@@ -158,6 +180,7 @@ final class ChatEngine: ObservableObject {
             Self.dropStaleSummary(&conversation)
         }
         error = nil
+        stoppedEarly = false
         return (texts.joined(separator: "\n"), images, files)
     }
 
@@ -358,8 +381,10 @@ final class ChatEngine: ObservableObject {
 
     private func respond(in id: UUID) async {
         busy = true
+        respondingID = id
         defer {
             busy = false
+            respondingID = nil
             stream.clear()
             save()
         }
@@ -375,6 +400,7 @@ final class ChatEngine: ObservableObject {
             return
         }
         error = nil
+        stoppedEarly = false
         // Settings fixed when the chat started; chats from before bots behave as they did.
         let bot = conversations.first { $0.id == id }?.bot
         let allowed = bot?.tools ?? .all
@@ -431,6 +457,7 @@ final class ChatEngine: ObservableObject {
                      "content": "Not run: the reply was cut off before this call was complete.", "is_error": true]
                 }
                 mutate(id) { $0.messages.append(["role": "user", "content": .array(results)]) }
+                stoppedEarly = true
                 error = L.t("回复被截断了，最后一步没有执行。说“继续”可以接着做。",
                             "The reply was cut off, so its last step didn't run. Say “continue” to go on.")
                 return
@@ -457,6 +484,7 @@ final class ChatEngine: ObservableObject {
             mutate(id) { $0.messages.append(["role": "user", "content": .array(results)]) }
             if Task.isCancelled { return }
         }
+        stoppedEarly = true
         error = L.t("这一轮操作太多，先停在这里。说“继续”可以接着做。", "Stopped after many steps. Say “continue” to keep going.")
     }
 
@@ -469,11 +497,11 @@ final class ChatEngine: ObservableObject {
         save()
     }
 
-    /// Refreshes what the screen shows now and writes the file a moment later, so the
-    /// several changes of one tool round become one write.
+    /// Refreshes what the screen shows now and writes the file at most 0.4 s after the
+    /// first change, so the several changes of one tool round become one write.
     private func save() {
         refreshCurrent()
-        writing?.cancel()
+        guard writing == nil else { return }
         writing = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard let self, !Task.isCancelled else { return }
@@ -492,10 +520,14 @@ final class ChatEngine: ObservableObject {
         Self.writer.async { Persistence.save(snapshot, to: "conversations.json") }
     }
 
-    /// Writes pending changes before the app is suspended; waits until they're on disk.
+    /// Writes pending changes before the app is suspended; waits until they're on disk,
+    /// including a write that was already queued.
     func flush() {
-        guard writing != nil else { return }
-        writing?.cancel()
+        guard let pending = writing else {
+            Self.writer.sync {}
+            return
+        }
+        pending.cancel()
         writing = nil
         let snapshot = conversations
         Self.writer.sync { Persistence.save(snapshot, to: "conversations.json") }

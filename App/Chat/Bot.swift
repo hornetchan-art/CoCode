@@ -67,6 +67,35 @@ struct Bot: Codable, Identifiable, Hashable {
 
     var displayName: String { name.isEmpty ? L.t("未命名", "Untitled") : name }
 
+    // MARK: - Sharing
+
+    /// cocode://bot?d=<base64url JSON>, to send to someone else's CoCode. The id isn't
+    /// included, so an imported bot is always a new one.
+    var shareLink: String {
+        var copy = self
+        copy.id = UUID()
+        let data = (try? JSONEncoder().encode(copy)) ?? Data()
+        let encoded = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "cocode://bot?d=" + encoded
+    }
+
+    /// The bot in a share link, or nil if the link isn't one.
+    static func from(link url: URL) -> Bot? {
+        guard url.scheme == "cocode", url.host == "bot",
+              var text = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "d" })?.value,
+              text.count < 200_000
+        else { return nil }
+        text = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        text += String(repeating: "=", count: (4 - text.count % 4) % 4)
+        guard let data = Data(base64Encoded: text), var bot = try? JSONDecoder().decode(Bot.self, from: data) else { return nil }
+        bot.id = UUID()
+        bot.name = String(bot.name.prefix(60))
+        bot.emoji = bot.emoji.first.map(String.init) ?? "🤖"
+        return bot
+    }
+
     // MARK: - Built-in presets
 
     /// Fixed ids, so "Restore presets" can tell which ones are missing.

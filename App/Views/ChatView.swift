@@ -78,7 +78,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if chat.currentRows.isEmpty && !chat.busy {
+                    if chat.currentRows.isEmpty {
                         emptyState
                     }
                     ForEach(chat.currentRows) { row in
@@ -87,10 +87,17 @@ struct ChatView: View {
                     if chat.canRedo, !chat.currentRows.isEmpty {
                         redoBar
                     }
-                    StreamingRow(stream: chat.stream, busy: chat.busy, proxy: proxy,
-                                 status: chat.compacting ? L.t("正在压缩上下文", "Compacting context") : (browser.activity ?? L.t("思考中", "Thinking")))
+                    // Compaction from the menu has no respondingID; it's for the chat that was open.
+                    if chat.respondingID == nil || chat.respondingID == chat.currentID {
+                        StreamingRow(stream: chat.stream, busy: chat.busy, proxy: proxy,
+                                     status: chat.compacting ? L.t("正在压缩上下文", "Compacting context") : (browser.activity ?? L.t("思考中", "Thinking")))
+                    }
                     if let error = chat.error {
                         Text(error).font(Theme.text(13)).foregroundStyle(Theme.pink).fixedSize(horizontal: false, vertical: true)
+                        if chat.stoppedEarly, !chat.busy {
+                            Button(L.t("继续", "Continue")) { chat.send(L.t("继续", "Continue")) }
+                                .buttonStyle(PillButtonStyle())
+                        }
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -147,9 +154,8 @@ struct ChatView: View {
     /// Under the last reply: copy it, ask again, or edit the last message and resend.
     private var redoBar: some View {
         HStack(spacing: 18) {
-            if let last = chat.currentRows.last(where: { if case .assistant = $0 { return true }; return false }),
-               case let .assistant(_, text) = last
-            {
+            // Only when the reply is the last row; after a failed request it would be an older one.
+            if case let .assistant(_, text)? = chat.currentRows.last {
                 Button { UIPasteboard.general.string = text } label: {
                     Label(L.t("复制", "Copy"), systemImage: "doc.on.doc")
                 }
@@ -385,16 +391,15 @@ private struct StreamingRow: View {
     let status: String
 
     var body: some View {
-        Group {
-            if !stream.text.isEmpty {
-                MarkdownText(text: stream.text)
-            } else if busy {
-                HStack(spacing: 8) {
-                    StatusDot(busy: true)
-                    Text(status).font(Theme.text(13)).foregroundStyle(Theme.haze)
-                }
+        if !stream.text.isEmpty {
+            MarkdownText(text: stream.text)
+                .onAppear { proxy.scrollTo("bottom") }
+                .onChange(of: stream.text) { _, _ in proxy.scrollTo("bottom") }
+        } else if busy {
+            HStack(spacing: 8) {
+                StatusDot(busy: true)
+                Text(status).font(Theme.text(13)).foregroundStyle(Theme.haze)
             }
         }
-        .onChange(of: stream.text) { _, _ in proxy.scrollTo("bottom") }
     }
 }

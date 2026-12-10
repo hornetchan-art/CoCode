@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Servers, their SSH sessions, and the Claude Code tasks running on them.
 @MainActor
@@ -228,7 +229,9 @@ final class TaskCenter: ObservableObject {
         do {
             try await ensureScripts(server, runner)
             tasks = try await runner.list()
-            TaskNotifier.remember(tasks)
+            // What the user has seen. A background check records what it notified about itself,
+            // so a refresh started by a background launch mustn't hide changes from it.
+            if UIApplication.shared.applicationState != .background { TaskNotifier.remember(tasks) }
             lastError = nil
             await recordHostKey(for: server)
         } catch {
