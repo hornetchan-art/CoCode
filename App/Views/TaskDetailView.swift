@@ -120,7 +120,15 @@ struct TaskDetailView: View {
         }
         .confirmationDialog(L.t("删除这个任务的记录？代码改动不会撤销。", "Delete this task's record? Code changes stay."), isPresented: $confirmDelete) {
             Button(L.t("删除", "Delete"), role: .destructive) {
-                Task { try? await tasks.delete(id: watcher.id); dismiss() }
+                Task {
+                    do {
+                        try await tasks.delete(id: watcher.id)
+                        dismiss()
+                    } catch {
+                        // Stay on the task, so a failed delete doesn't look like a done one.
+                        watcher.error = error.localizedDescription
+                    }
+                }
             }
         }
         .sensoryFeedback(.warning, trigger: watcher.approvals.count) { old, new in new > old }

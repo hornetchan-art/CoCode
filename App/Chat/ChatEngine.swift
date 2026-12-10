@@ -529,7 +529,17 @@ final class ChatEngine: ObservableObject {
         writing = nil
         let (changed, gone) = takePending()
         guard !changed.isEmpty || !gone.isEmpty else { return }
-        Self.writer.async { Self.write(changed, removing: gone) }
+        Self.writer.async { [weak self] in
+            let ok = Self.write(changed, removing: gone)
+            if !ok { Task { @MainActor in self?.reportWriteFailure(changed) } }
+        }
+    }
+
+    /// The chats stay in memory and are tried again with the next change.
+    private func reportWriteFailure(_ chats: [Conversation]) {
+        dirty.formUnion(chats.map(\.id))
+        error = L.t("对话没能保存到手机上，可能是存储空间满了。腾出空间后，下一次改动会再保存。",
+                    "Couldn't save chats on this phone; storage may be full. They'll be saved again with the next change once there's room.")
     }
 
     private func takePending() -> ([Conversation], Set<UUID>) {
@@ -541,10 +551,14 @@ final class ChatEngine: ObservableObject {
         return (changed, gone)
     }
 
-    private nonisolated static func write(_ changed: [Conversation], removing gone: Set<UUID>) {
+    /// False if a chat couldn't be written.
+    @discardableResult
+    private nonisolated static func write(_ changed: [Conversation], removing gone: Set<UUID>) -> Bool {
         let store = ConversationStore()
-        for conversation in changed { store.write(conversation) }
+        var ok = true
+        for conversation in changed where !store.write(conversation) { ok = false }
         for id in gone { store.remove(id) }
+        return ok
     }
 
     /// Writes pending changes before the app is suspended; waits until they're on disk,
