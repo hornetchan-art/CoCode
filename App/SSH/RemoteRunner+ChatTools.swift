@@ -48,7 +48,7 @@ extension RemoteRunner {
         lines.append("tmux capture-pane -p -J -t \"$T\" -S -\(max(0, min(historyLines, 3000)))")
         let typed = (text?.isEmpty == false) || secret != nil || !keys.isEmpty
         let input = secret.map { Data($0.utf8).base64EncodedString() + "\n" }
-        let output = try await self.session.run(lines.joined(separator: "\n"), input: input, idempotent: !typed)
+        let output = try await run(lines.joined(separator: "\n"), input: input, idempotent: !typed, deadline: wait + 60)
         if output.stdout.contains("__cocode_no_tmux") {
             throw SSHError.remote("tmux isn't installed on this server. Install it as root (apt-get install -y tmux, dnf install -y tmux, …) with vps_run_command, or ask the user to.")
         }
@@ -67,7 +67,7 @@ extension RemoteRunner {
 
     func closeTerminal(name: String) async throws {
         let session = "cocode-" + String(name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(32))
-        _ = try await self.session.run("tmux kill-session -t '=\(session)' 2>/dev/null; true")
+        _ = try await run("tmux kill-session -t '=\(session)' 2>/dev/null; true", deadline: 60)
     }
 
     // MARK: - sudo for the chat's commands, approved on the phone (see SudoApproval)
@@ -84,12 +84,12 @@ extension RemoteRunner {
 
     /// sudo requests from the chat's commands that nobody has answered yet.
     func pendingChatSudo() async throws -> [ApprovalRequest] {
-        let output = try await session.run("""
+        let output = try await run("""
             d="$HOME/.cocode/sudo"; [ -d "$d" ] || exit 0
             find "$d" -maxdepth 1 -name 'sudo-*' -mmin +1440 -delete 2>/dev/null
             for f in "$d"/sudo-*.json; do [ -f "$f" ] || continue; [ -e "${f%.json}.answer" ] && continue; \
             printf 'REQ:%s\\n' "$(base64 < "$f" | tr -d '\\n')"; done
-            """)
+            """, deadline: 60)
         return output.stdout.split(separator: "\n").compactMap { line in
             guard line.hasPrefix("REQ:"), let data = Data(base64Encoded: String(line.dropFirst(4))) else { return nil }
             return try? JSONDecoder().decode(ApprovalRequest.self, from: data)
@@ -101,10 +101,10 @@ extension RemoteRunner {
         let id = Self.id(request)
         var payload: [String: JSONValue] = ["allow": .bool(allow), "message": .string(message ?? "")]
         if let signature { payload["signature"] = .string(signature) }
-        _ = try await session.run("""
+        _ = try await run("""
             d="$HOME/.cocode/sudo"; [ -f "$d/\(id).json" ] && [ ! -e "$d/\(id).answer" ] || exit 0
             printf %s '\(Self.encode(payload))' | base64 -d > "$d/\(id).answer.tmp" && mv -f "$d/\(id).answer.tmp" "$d/\(id).answer"
-            """, idempotent: false)
+            """, idempotent: false, deadline: 60)
     }
 
     // MARK: - Files and background jobs for the chat assistant (plain shell, no CoCode scripts needed)
@@ -132,7 +132,7 @@ extension RemoteRunner {
         elif [ ! -r "$f" ]; then echo "ERR:Not readable by this user: $f"; else \
         echo "SIZE:$(wc -c < "$f" | tr -d ' ')"; head -c \(maxBytes) "$f" | base64 | tr -d '\\n'; echo; fi
         """
-        let lines = try await session.run(script).stdout.components(separatedBy: "\n")
+        let lines = try await run(script, deadline: 120).stdout.components(separatedBy: "\n")
         let first = lines.first ?? ""
         if first.hasPrefix("ERR:") { throw SSHError.remote(String(first.dropFirst(4))) }
         guard first.hasPrefix("SIZE:"), let size = Int(first.dropFirst(5)), lines.count > 1,
@@ -165,11 +165,11 @@ extension RemoteRunner {
                 && if cat \(tmp) > "$f"; then rm -f \(tmp); echo written; else rm -f \(tmp); fi
                 """
             }
-            let output = try await session.run("{ " + script + "; } 2>&1", idempotent: false)
+            let output = try await run("{ " + script + "; } 2>&1", idempotent: false, deadline: 120)
             if i == chunks.count - 1, !output.stdout.contains("written") {
                 throw SSHError.remote(L.t("写入失败：", "Couldn't write the file: ") + (output.stdout + output.stderr).prefix(400))
             } else if i < chunks.count - 1, output.exitCode != 0 {
-                _ = try? await session.run("rm -f \(tmp)")
+                _ = try? await run("rm -f \(tmp)", deadline: 30)
                 throw SSHError.remote(L.t("上传失败：", "Upload failed: ") + (output.stdout + output.stderr).prefix(400))
             }
         }
@@ -181,11 +181,11 @@ extension RemoteRunner {
         let id = Self.id(id)
         let script = Data((Self.sudoShim + "\n" + command).utf8).base64EncodedString()
         let dir = "\"$HOME\"/.cocode/jobs"
-        let output = try await session.run("""
+        let output = try await run("""
             mkdir -p \(dir) && cd \(dir) && echo \(script) | base64 -d > \(id).sh || exit 1
             setsid nohup sh -c 'cd; bash -l "$0" < /dev/null; echo $? > "$0.status"' "$PWD/\(id).sh" > \(id).log 2>&1 < /dev/null & \
             echo $! > \(id).pid; echo "PID:$!"
-            """, idempotent: false)
+            """, idempotent: false, deadline: 60)
         guard let line = output.stdout.components(separatedBy: "\n").first(where: { $0.hasPrefix("PID:") }),
               let pid = Int(line.dropFirst(4)) else {
             throw SSHError.remote(L.t("后台命令没能启动：", "The background command didn't start: ") + (output.stdout + output.stderr).prefix(400))
@@ -202,12 +202,12 @@ extension RemoteRunner {
 
     func jobState(id: String, tailBytes: Int) async throws -> JobState {
         let id = Self.id(id)
-        let output = try await session.run("""
+        let output = try await run("""
             cd "$HOME"/.cocode/jobs 2>/dev/null && [ -f \(id).sh ] || { echo NONE; exit 0; }; \
             p=$(cat \(id).pid 2>/dev/null); \
             if [ ! -f \(id).sh.status ] && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo RUNNING; else echo STOPPED; fi; \
             echo "PID:$p"; echo "STATUS:$(cat \(id).sh.status 2>/dev/null)"; tail -c \(tailBytes) \(id).log 2>/dev/null
-            """).stdout
+            """, deadline: 60).stdout
         var lines = output.components(separatedBy: "\n")
         let state = lines.isEmpty ? "NONE" : lines.removeFirst()
         if state == "NONE" { throw SSHError.remote("No background job \(id) on this server.") }

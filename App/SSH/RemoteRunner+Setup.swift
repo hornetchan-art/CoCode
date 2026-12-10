@@ -5,7 +5,7 @@ import Foundation
 extension RemoteRunner {
     /// Logs in and runs `echo`; true if the server answered.
     func ping() async throws {
-        let ping = try await session.run("echo cocode-ok")
+        let ping = try await run("echo cocode-ok", deadline: 60)
         guard ping.stdout.contains("cocode-ok") else {
             throw SSHError.remote(L.t("登录成功，但最简单的命令 echo 都没有正常返回。", "Logged in, but even a plain echo didn't come back.")
                                   + "\nexit \(ping.exitCode)\n" + String((ping.stdout + ping.stderr).prefix(600)))
@@ -49,7 +49,7 @@ extension RemoteRunner {
 
     func check() async throws -> ServerCheck {
         // A plain command first, so a broken SSH setup isn't mistaken for a CoCode problem.
-        let ping = try await session.run("echo cocode-ok")
+        let ping = try await run("echo cocode-ok", deadline: 60)
         guard ping.stdout.contains("cocode-ok") else {
             throw SSHError.remote(L.t("登录成功，但最简单的命令 echo 都没有正常返回。", "Logged in, but even a plain echo didn't come back.")
                                   + "\nexit \(ping.exitCode)\n" + String((ping.stdout + ping.stderr).prefix(600)))
@@ -205,7 +205,7 @@ extension RemoteRunner {
         if [ -f install.pid ] && kill -0 "$(cat install.pid)" 2>/dev/null; then echo RUNNING; else echo STOPPED; fi; \
         echo "STATUS:$(cat install.status 2>/dev/null)"; tail -c 3000 install.log 2>/dev/null
         """
-        let output = try await session.run(script).stdout
+        let output = try await run(script, deadline: 60).stdout
         var lines = output.components(separatedBy: "\n")
         let state = lines.isEmpty ? "NONE" : lines.removeFirst()
         if state == "NONE" { return InstallProgress(running: false, exitCode: nil, log: "") }

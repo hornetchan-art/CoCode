@@ -23,10 +23,10 @@ struct RemoteRunner {
     func shell(_ command: String, timeoutSeconds: Int) async throws -> CommandOutput {
         let script = Data((Self.sudoShim + "\n" + command).utf8).base64EncodedString()
         let seconds = max(5, min(timeoutSeconds, 1800))
-        return try await session.run(
+        return try await run(
             "f=$(mktemp) && echo \(script) | base64 -d > \"$f\" && timeout -k 5 \(seconds) bash -l \"$f\" < /dev/null 2>&1; "
                 + "code=$?; rm -f \"$f\"; echo \"__cocode_exit=$code\"",
-            idempotent: false)
+            idempotent: false, deadline: Double(seconds) + 60)
     }
 
 
@@ -187,16 +187,7 @@ struct RemoteRunner {
     /// connection: a half-open TCP link after a network switch never errors on its own.
     /// The session is then dropped, so the next call reconnects.
     func call<T: Decodable>(timeout: Double = 90, _ args: String...) async throws -> T {
-        let command = ([Self.runner] + args).joined(separator: " ")
-        let session = session
-        let output: CommandOutput
-        do {
-            output = try await Self.withDeadline(seconds: timeout) { try await session.run(command) }
-        } catch is DeadlineExceeded {
-            await session.close()
-            throw SSHError.connection(L.t("服务器 \(Int(timeout)) 秒没有回应，连接可能断了。已断开，下次会重新连接。",
-                                          "The server didn't answer for \(Int(timeout)) seconds; the connection may have dropped. It was closed and will reconnect next time."))
-        }
+        let output = try await run(([Self.runner] + args).joined(separator: " "), deadline: timeout)
         let text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let data = Data(text.utf8)
         if let remote = try? JSONDecoder().decode(RemoteError.self, from: data) {
@@ -218,44 +209,75 @@ struct RemoteRunner {
         }
     }
 
+    /// `session.run`, given up after `deadline` seconds, which also covers connecting and
+    /// one reconnect. Only a dead connection takes that long: a half-open TCP link after a
+    /// network switch never errors on its own, and its reads don't stop when cancelled. The
+    /// session is then closed, so the next command reconnects. For a command that changes
+    /// things (`idempotent: false`), the error says it may have run.
+    func run(_ command: String, input: String? = nil, idempotent: Bool = true, deadline: Double) async throws -> CommandOutput {
+        let session = session
+        do {
+            return try await Self.withDeadline(seconds: deadline) {
+                try await session.run(command, input: input, idempotent: idempotent)
+            }
+        } catch is DeadlineExceeded {
+            await session.close()
+            var text = L.t("服务器 \(Int(deadline)) 秒没有回应，连接可能断了。已断开，下次会重新连接。",
+                           "The server didn't answer for \(Int(deadline)) seconds; the connection may have dropped. It was closed and will reconnect next time.")
+            if !idempotent { text += "\n" + L.t("命令可能已经执行了。", "The command may have run.") }
+            throw SSHError.connection(text)
+        }
+    }
+
     struct DeadlineExceeded: Error {}
 
     /// `body`'s result, or `DeadlineExceeded` after `seconds`. A task group can't do this:
     /// it waits for every child to finish, and an SSH read on a dead connection doesn't stop
-    /// when cancelled. Here the caller gets its answer on time and `body` is cancelled and
-    /// left to end on its own.
+    /// when cancelled. Here the caller gets its answer on time; `body` is cancelled and left
+    /// to end on its own. Whichever finishes first cancels the other.
     static func withDeadline<T>(seconds: Double, _ body: @escaping () async throws -> T) async throws -> T {
-        let once = Once()
+        let race = Race()
         return try await withCheckedThrowingContinuation { continuation in
-            let work = Task {
+            race.add(Task {
                 do {
                     let value = try await body()
-                    if once.claim() { continuation.resume(returning: value) }
+                    if race.finish() { continuation.resume(returning: value) }
                 } catch {
-                    if once.claim() { continuation.resume(throwing: error) }
+                    if race.finish() { continuation.resume(throwing: error) }
                 }
-            }
-            Task {
+            })
+            race.add(Task {
                 try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                if once.claim() {
-                    work.cancel()
-                    continuation.resume(throwing: DeadlineExceeded())
-                }
-            }
+                if race.finish() { continuation.resume(throwing: DeadlineExceeded()) }
+            })
         }
     }
 
-    /// Lets exactly one of two racing tasks resume a continuation.
-    private final class Once: @unchecked Sendable {
+    /// Lets exactly one of two racing tasks resume a continuation, and cancels the other.
+    private final class Race: @unchecked Sendable {
         private let lock = NSLock()
         private var done = false
+        private var tasks: [Task<Void, Never>] = []
 
-        func claim() -> Bool {
+        /// True for the first caller only. Cancelling happens outside the lock, in case a
+        /// cancellation handler runs right away.
+        func finish() -> Bool {
             lock.lock()
-            defer { lock.unlock() }
-            if done { return false }
+            guard !done else { lock.unlock(); return false }
             done = true
+            let running = tasks
+            tasks = []
+            lock.unlock()
+            running.forEach { $0.cancel() }
             return true
+        }
+
+        func add(_ task: Task<Void, Never>) {
+            lock.lock()
+            let late = done
+            if !late { tasks.append(task) }
+            lock.unlock()
+            if late { task.cancel() }
         }
     }
 
