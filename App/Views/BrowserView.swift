@@ -83,6 +83,8 @@ struct BrowserView: View {
                 }
                 .padding(.bottom, 12)
             }
+            // The page runs under the dock, so the area around the rounded box shows the page, not a blue strip.
+            .ignoresSafeArea(edges: .bottom)
             if let prompt = chat.pendingApproval {
                 ApprovalCard(prompt: prompt, onAnswer: { chat.answer($0, secret: $1) })
                     .padding(12)
