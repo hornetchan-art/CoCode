@@ -16,7 +16,10 @@ struct TaskDetailView: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var importingFile = false
     @State private var confirmDelete = false
+    /// Whether this screen is showing; polling runs only while it is and the app is active.
+    @State private var visible = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
 
     init(id: String, center: TaskCenter) {
         _watcher = StateObject(wrappedValue: TaskWatcher(id: id, center: center))
@@ -33,9 +36,10 @@ struct TaskDetailView: View {
                         if watcher.earlierStart > 0 {
                             Button {
                                 Task {
+                                    let firstRow = watcher.transcript.idBase
                                     let added = await watcher.loadEarlier()
                                     // Keep the reader where they were: the old first row moved down.
-                                    if added > 0 { proxy.scrollTo(added, anchor: .top) }
+                                    if added > 0 { proxy.scrollTo(firstRow, anchor: .top) }
                                 }
                             } label: {
                                 Label(watcher.loadingEarlier ? L.t("加载中…", "Loading…") : L.t("加载更早的消息", "Load earlier messages"),
@@ -45,8 +49,8 @@ struct TaskDetailView: View {
                             .buttonStyle(PillButtonStyle())
                             .disabled(watcher.loadingEarlier)
                         }
-                        ForEach(Array(watcher.transcript.rows.enumerated()), id: \.offset) { _, row in
-                            rowView(row)
+                        ForEach(watcher.transcript.identifiedRows) { item in
+                            rowView(item.row)
                         }
                         if active && watcher.approvals.isEmpty {
                             HStack(spacing: 8) {
@@ -119,8 +123,12 @@ struct TaskDetailView: View {
                 Task { try? await tasks.delete(id: watcher.id); dismiss() }
             }
         }
-        .onAppear { watcher.start() }
-        .onDisappear { watcher.stop() }
+        .onAppear { visible = true; if phase == .active { watcher.start() } }
+        .onDisappear { visible = false; watcher.stop() }
+        // No polling in the background: each poll is an SSH command, and nobody is watching.
+        .onChange(of: phase) { _, now in
+            if now == .active, visible { watcher.start() } else if now == .background { watcher.stop() }
+        }
         // The mode changes on the server when a plan is approved; effort is the task's own.
         .onChange(of: watcher.summary?.mode) { _, value in
             if let m = value.flatMap(TaskMode.init(rawValue:)) { mode = m }

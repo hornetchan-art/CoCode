@@ -67,6 +67,8 @@ struct RootView: View {
         .background(Theme.page.ignoresSafeArea())
         .onChange(of: phase) { _, now in
             if now == .active { Task { await tasks.refresh() } }
+            // Chats are written a moment after each change; don't lose that moment on suspend.
+            if now == .background { chat.flush() }
         }
         .onAppear { KeyboardDismiss.shared.install() }
         .task {

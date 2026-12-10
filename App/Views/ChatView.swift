@@ -63,21 +63,14 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if rows.isEmpty && chat.streamingText.isEmpty {
+                    if chat.currentRows.isEmpty && !chat.busy {
                         emptyState
                     }
-                    ForEach(rows) { row in
+                    ForEach(chat.currentRows) { row in
                         rowView(row).id(row.id)
                     }
-                    if !chat.streamingText.isEmpty {
-                        MarkdownText(text: chat.streamingText).id("streaming")
-                    } else if chat.busy {
-                        HStack(spacing: 8) {
-                            StatusDot(busy: true)
-                            Text(chat.compacting ? L.t("正在压缩上下文", "Compacting context") : (browser.activity ?? L.t("思考中", "Thinking"))).font(Theme.text(13)).foregroundStyle(Theme.haze)
-                        }
-                        .id("busy")
-                    }
+                    StreamingRow(stream: chat.stream, busy: chat.busy, proxy: proxy,
+                                 status: chat.compacting ? L.t("正在压缩上下文", "Compacting context") : (browser.activity ?? L.t("思考中", "Thinking")))
                     if let error = chat.error {
                         Text(error).font(Theme.text(13)).foregroundStyle(Theme.pink).fixedSize(horizontal: false, vertical: true)
                     }
@@ -96,13 +89,10 @@ struct ChatView: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            .onChange(of: rows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
-            .onChange(of: chat.streamingText) { _, _ in proxy.scrollTo("bottom") }
+            .onChange(of: chat.currentRows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             .onChange(of: chat.pendingApproval?.id) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
         }
     }
-
-    private var rows: [ChatRow] { chat.current.map(ChatRow.rows(for:)) ?? [] }
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -159,7 +149,7 @@ struct ChatView: View {
                 .background(RoundedRectangle(cornerRadius: 14).fill(Theme.ink))
             }
         case let .assistant(_, text):
-            MarkdownText(text: text)
+            MarkdownText(text: text).equatable()
         case let .marker(_, text):
             HStack(spacing: 8) {
                 Rectangle().fill(Theme.faint).frame(height: 1)
@@ -320,6 +310,29 @@ struct ChatView: View {
         } label: {
             Image(systemName: "list.bullet")
         }
+    }
+}
+
+/// The reply while it streams, or what the assistant is doing. It watches the stream on its
+/// own, so the rest of the chat isn't redrawn for every few tokens.
+private struct StreamingRow: View {
+    @ObservedObject var stream: StreamingText
+    let busy: Bool
+    let proxy: ScrollViewProxy
+    let status: String
+
+    var body: some View {
+        Group {
+            if !stream.text.isEmpty {
+                MarkdownText(text: stream.text)
+            } else if busy {
+                HStack(spacing: 8) {
+                    StatusDot(busy: true)
+                    Text(status).font(Theme.text(13)).foregroundStyle(Theme.haze)
+                }
+            }
+        }
+        .onChange(of: stream.text) { _, _ in proxy.scrollTo("bottom") }
     }
 }
 

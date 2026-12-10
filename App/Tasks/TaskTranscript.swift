@@ -32,6 +32,19 @@ struct TaskTranscript {
     }
 
     private(set) var rows: [Row] = []
+    /// The id of rows[0]. Loading earlier events puts rows in front; lowering this by
+    /// as many keeps every shown row's id, so SwiftUI doesn't rebuild the whole list.
+    var idBase = 0
+
+    struct IdentifiedRow: Identifiable {
+        let id: Int
+        let row: Row
+    }
+
+    var identifiedRows: [IdentifiedRow] {
+        rows.enumerated().map { IdentifiedRow(id: idBase + $0.offset, row: $0.element) }
+    }
+
     private var toolIndex: [String: Int] = [:]
     /// The newest screenshot, for the task header.
     private(set) var latestImage: String?

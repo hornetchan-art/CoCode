@@ -3,7 +3,7 @@ import UIKit
 
 /// Light Markdown: inline styles via AttributedString, fenced code blocks as
 /// monospaced panels with a copy button.
-struct MarkdownText: View {
+struct MarkdownText: View, Equatable {
     let text: String
 
     private enum Part: Hashable {
@@ -95,12 +95,27 @@ struct CodeBlock: View {
 }
 
 /// A base64 image (screenshots), tap to enlarge.
-struct Base64Image: View {
+struct Base64Image: View, Equatable {
     let data: String
     var maxHeight: CGFloat = 220
 
+    /// Decoded images, so scrolling and redraws don't decode the same JPEG again.
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 60
+        return cache
+    }()
+
+    static func image(_ data: String) -> UIImage? {
+        let key = "\(data.utf8.count)-\(data.hashValue)" as NSString
+        if let image = cache.object(forKey: key) { return image }
+        guard let image = Data(base64Encoded: data).flatMap(UIImage.init(data:)) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
     var body: some View {
-        if let image = Data(base64Encoded: data).flatMap(UIImage.init(data:)) {
+        if let image = Self.image(data) {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()

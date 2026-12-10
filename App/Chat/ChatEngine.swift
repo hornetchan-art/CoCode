@@ -7,9 +7,13 @@ import UIKit
 final class ChatEngine: ObservableObject {
     @Published private(set) var conversations: [Conversation] = []
     @Published var currentID: UUID? {
-        didSet { refreshContextTokens() }
+        didSet { refreshCurrent() }
     }
-    @Published private(set) var streamingText = ""
+    /// The reply as it streams in. Kept out of this object's own @Published values, so a
+    /// token only redraws the row that shows it, not every screen that watches the engine.
+    let stream = StreamingText()
+    /// Rows for the current chat, rebuilt when its messages change rather than on every redraw.
+    @Published private(set) var currentRows: [ChatRow] = []
     @Published private(set) var busy = false
     @Published private(set) var compacting = false
     /// Estimated tokens the current chat sends, refreshed when it changes.
@@ -47,7 +51,7 @@ final class ChatEngine: ObservableObject {
         conversations = (Persistence.load([Conversation].self, from: "conversations.json") ?? [])
             .sorted { $0.updated > $1.updated }
         currentID = conversations.first?.id
-        refreshContextTokens()
+        refreshCurrent()
     }
 
     var current: Conversation? { conversations.first { $0.id == currentID } }
@@ -241,7 +245,7 @@ final class ChatEngine: ObservableObject {
         busy = true
         defer {
             busy = false
-            streamingText = ""
+            stream.clear()
             save()
         }
         guard let client = AnthropicClient() else {
@@ -274,7 +278,7 @@ final class ChatEngine: ObservableObject {
         for _ in 0 ..< Self.maxRounds {
             await compact(id, client: client, force: false)
             guard let conversation = conversations.first(where: { $0.id == id }) else { return }
-            streamingText = ""
+            stream.clear()
             let reply: AssistantTurn
             do {
                 reply = try await client.stream(model: activeModel,
@@ -286,7 +290,7 @@ final class ChatEngine: ObservableObject {
                                                                                  servers: serverList),
                                                 messages: conversation.apiMessages(), tools: tools,
                                                 temperature: bot?.temperature) { [weak self] delta in
-                    self?.streamingText += delta
+                    self?.stream.append(delta)
                 }
             } catch is CancellationError {
                 return
@@ -300,7 +304,7 @@ final class ChatEngine: ObservableObject {
             if !content.isEmpty {
                 mutate(id) { $0.messages.append(["role": "assistant", "content": .array(content)]) }
             }
-            streamingText = ""
+            stream.clear()
             guard !reply.toolUses.isEmpty else { return }
             guard reply.stopReason == "tool_use" else {
                 // Cut off mid-call (max_tokens, or the stream ended early). The tool_use still
@@ -348,13 +352,42 @@ final class ChatEngine: ObservableObject {
         save()
     }
 
+    /// Refreshes what the screen shows now and writes the file a moment later, so the
+    /// several changes of one tool round become one write.
     private func save() {
-        Persistence.save(conversations, to: "conversations.json")
-        refreshContextTokens()
+        refreshCurrent()
+        writing?.cancel()
+        writing = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.writeSoon()
+        }
     }
 
-    private func refreshContextTokens() {
-        contextTokens = current?.estimatedTokens() ?? 0
+    private var writing: Task<Void, Never>?
+    /// One queue, so writes land in order. The encode and write of every chat (images
+    /// included) run here instead of on the main thread.
+    private static let writer = DispatchQueue(label: "CoCode.conversations", qos: .utility)
+
+    private func writeSoon() {
+        writing = nil
+        let snapshot = conversations
+        Self.writer.async { Persistence.save(snapshot, to: "conversations.json") }
+    }
+
+    /// Writes pending changes before the app is suspended; waits until they're on disk.
+    func flush() {
+        guard writing != nil else { return }
+        writing?.cancel()
+        writing = nil
+        let snapshot = conversations
+        Self.writer.sync { Persistence.save(snapshot, to: "conversations.json") }
+    }
+
+    private func refreshCurrent() {
+        let conversation = current
+        currentRows = conversation.map(ChatRow.rows(for:)) ?? []
+        contextTokens = conversation?.estimatedTokens() ?? 0
     }
 
     /// Whether a picked file can go into a chat: a PDF, or text (UTF-8).
@@ -379,5 +412,33 @@ final class ChatEngine: ObservableObject {
     /// Downscaled to 1568 px on the long side, the size Claude reads images at.
     private static func jpeg(_ image: UIImage) -> Data? {
         TaskAttachment.downscaled(image).jpegData(compressionQuality: 0.75)
+    }
+}
+
+/// Streamed reply text. Deltas are gathered and published about every 50 ms, so a fast
+/// stream re-renders its Markdown 20 times a second at most instead of once per token.
+@MainActor
+final class StreamingText: ObservableObject {
+    @Published private(set) var text = ""
+    private var pending = ""
+    private var flushing: Task<Void, Never>?
+
+    func append(_ delta: String) {
+        pending += delta
+        guard flushing == nil else { return }
+        flushing = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.text += self.pending
+            self.pending = ""
+            self.flushing = nil
+        }
+    }
+
+    func clear() {
+        flushing?.cancel()
+        flushing = nil
+        pending = ""
+        if !text.isEmpty { text = "" }
     }
 }

@@ -252,7 +252,7 @@ struct RemoteRunner {
     }
 
     /// cocode-run version this app needs and ships (server/cocode-run VERSION).
-    static let requiredVersion = 8
+    static let requiredVersion = 9
     private static let rawBase = "https://raw.githubusercontent.com/hornetchan-art/CoCode/main/server/"
 
     static let scriptNames = ["cocode-run", "cocode-approve"]
@@ -379,6 +379,16 @@ struct RemoteRunner {
         let _: OK = try await call("stop", Self.id(id))
     }
 
+    struct PruneResult: Decodable {
+        var deleted: Int
+        var freed: Int
+    }
+
+    /// Deletes tasks that ended more than `days` days ago (cocode-run 9+).
+    func prune(days: Int) async throws -> PruneResult {
+        try await call("prune", String(max(1, days)))
+    }
+
     func delete(id: String) async throws {
         let _: OK = try await call("delete", Self.id(id))
     }
@@ -422,7 +432,8 @@ struct RemoteRunner {
 
     func file(id: String, name: String) async throws -> Data {
         guard name.allSatisfy({ $0.isLetter || $0.isNumber || "-_.".contains($0) }) else { throw SSHError.badReply(name) }
-        let reply: FileReply = try await call("file", Self.id(id), name)
+        // Files can be large; give the transfer longer than other calls.
+        let reply: FileReply = try await call(timeout: 180, "file", Self.id(id), name)
         return Data(base64Encoded: reply.data) ?? Data()
     }
 
@@ -440,7 +451,13 @@ struct RemoteRunner {
 
     private func setEnvOnce(_ values: [String: String]) async throws {
         let payload = Self.encode(values.mapValues { JSONValue.string($0) })
-        var output = try await withTimeout(seconds: 20) { try await session.run(Self.runner + " setenv", input: payload + "\n") }
+        let session = session
+        var output: CommandOutput
+        do {
+            output = try await Self.withDeadline(seconds: 20) { try await session.run(Self.runner + " setenv", input: payload + "\n") }
+        } catch is DeadlineExceeded {
+            throw SSHError.remote("timeout")
+        }
         if output.stdout.contains("no input on stdin") {
             // This server doesn't pass stdin through; send it as an argument instead.
             // It's visible in the process list for a moment, which only matters on shared servers.
@@ -589,8 +606,20 @@ struct RemoteRunner {
         try await call(command, Self.encode(payload))
     }
 
-    private func call<T: Decodable>(_ args: String...) async throws -> T {
-        let output = try await session.run(([Self.runner] + args).joined(separator: " "))
+    /// Runs cocode-run with `args`. Each of its commands answers within seconds; one that
+    /// doesn't within `timeout` is on a dead connection (a half-open TCP link after a network
+    /// switch never errors on its own), so the session is dropped for the next call to reconnect.
+    private func call<T: Decodable>(timeout: Double = 45, _ args: String...) async throws -> T {
+        let command = ([Self.runner] + args).joined(separator: " ")
+        let session = session
+        let output: CommandOutput
+        do {
+            output = try await Self.withDeadline(seconds: timeout) { try await session.run(command) }
+        } catch is DeadlineExceeded {
+            await session.close()
+            throw SSHError.connection(L.t("服务器 \(Int(timeout)) 秒没有回应，连接可能断了。已断开，下次会重新连接。",
+                                          "The server didn't answer for \(Int(timeout)) seconds; the connection may have dropped. It was closed and will reconnect next time."))
+        }
         let text = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let data = Data(text.utf8)
         if let remote = try? JSONDecoder().decode(RemoteError.self, from: data) {
@@ -612,16 +641,44 @@ struct RemoteRunner {
         }
     }
 
-    private func withTimeout<T: Sendable>(seconds: Double, _ body: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await body() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw SSHError.remote("timeout")
+    private struct DeadlineExceeded: Error {}
+
+    /// `body`'s result, or `DeadlineExceeded` after `seconds`. A task group can't do this:
+    /// it waits for every child to finish, and an SSH read on a dead connection doesn't stop
+    /// when cancelled. Here the caller gets its answer on time and `body` is cancelled and
+    /// left to end on its own.
+    private static func withDeadline<T>(seconds: Double, _ body: @escaping () async throws -> T) async throws -> T {
+        let once = Once()
+        return try await withCheckedThrowingContinuation { continuation in
+            let work = Task {
+                do {
+                    let value = try await body()
+                    if once.claim() { continuation.resume(returning: value) }
+                } catch {
+                    if once.claim() { continuation.resume(throwing: error) }
+                }
             }
-            let value = try await group.next()!
-            group.cancelAll()
-            return value
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if once.claim() {
+                    work.cancel()
+                    continuation.resume(throwing: DeadlineExceeded())
+                }
+            }
+        }
+    }
+
+    /// Lets exactly one of two racing tasks resume a continuation.
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
         }
     }
 
