@@ -12,18 +12,10 @@ extension EnvironmentValues {
     }
 }
 
-private let tabOnlyDockHeight: CGFloat = 80
-
 extension View {
     /// The bottom dock with only the tab row.
     func tabDock() -> some View {
         tabDock { EmptyView() }
-    }
-
-    /// The browser's tab-only dock overlays the page instead of reserving an opaque-looking strip.
-    /// Its transparent margins therefore reveal the web page around the rounded box.
-    func browserTabDock() -> some View {
-        tabDock(spacing: -tabOnlyDockHeight, above: { EmptyView() }, composer: { EmptyView() })
     }
 
     /// The bottom dock: `composer` on top, the tab row under it, both in one rounded box.
@@ -32,13 +24,12 @@ extension View {
     }
 
     /// The bottom dock with `above` drawn outside the box, just over its top edge.
-    func tabDock<Above: View, Composer: View>(spacing: CGFloat = 0,
-                                              @ViewBuilder above: () -> Above,
+    func tabDock<Above: View, Composer: View>(@ViewBuilder above: () -> Above,
                                               @ViewBuilder composer: () -> Composer) -> some View
     {
         // Hidden here rather than once in RootView so pushed screens (task detail) hide it too.
         toolbar(.hidden, for: .tabBar)
-            .safeAreaInset(edge: .bottom, spacing: spacing) {
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 TabDock(above: above(), composer: composer())
             }
     }

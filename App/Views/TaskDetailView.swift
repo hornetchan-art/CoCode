@@ -66,6 +66,13 @@ struct TaskDetailView: View {
                 // earlier ones loaded at the top.
                 .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
+                // Same as the chat: scroll to the newest row once the dock's height is known.
+                .onAppear {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
                 .onChange(of: watcher.transcript.rows.last) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             }
             if !watcher.transcript.todos.isEmpty {

@@ -89,7 +89,7 @@ struct BrowserView: View {
                     .background(Theme.page)
             }
         }
-        .browserTabDock()
+        .tabDock()
         .background(Theme.page.ignoresSafeArea())
         .onChange(of: browser.url) { _, url in
             if !editing { address = url?.absoluteString ?? "" }
