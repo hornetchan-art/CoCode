@@ -14,6 +14,7 @@ struct ChatView: View {
     @State private var files: [TaskAttachment] = []
     @State private var importingFile = false
     @State private var pickingModel = false
+    @State private var managingBots = false
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -34,10 +35,25 @@ struct ChatView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { conversationMenu }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { chat.newConversation() } label: { Image(systemName: "square.and.pencil") }
-                        .disabled(chat.busy)
+                    // Tap starts a chat with the default bot; hold to pick another.
+                    Menu {
+                        ForEach(chat.bots) { bot in
+                            Button("\(bot.emoji) \(bot.displayName)") { chat.newConversation(bot: bot) }
+                        }
+                        Divider()
+                        Button { managingBots = true } label: {
+                            Label(L.t("管理 Bot…", "Manage bots…"), systemImage: "slider.horizontal.3")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    } primaryAction: {
+                        chat.newConversation()
+                    }
+                    .disabled(chat.busy)
+                    .accessibilityLabel(L.t("新对话", "New chat"))
                 }
             }
+            .sheet(isPresented: $managingBots) { BotList() }
         }
     }
 
@@ -101,6 +117,21 @@ struct ChatView: View {
                     .font(Theme.text(14, .medium))
                     .foregroundStyle(Theme.yellow)
             }
+            if !chat.bots.isEmpty {
+                Text(L.t("用哪个 Bot", "Bot")).font(Theme.text(12.5)).foregroundStyle(Theme.haze).padding(.top, 8)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(chat.bots) { bot in
+                            Button("\(bot.emoji) \(bot.displayName)") { chat.newConversation(bot: bot) }
+                                .buttonStyle(PillButtonStyle(filled: chat.current?.bot?.id == bot.id))
+                        }
+                        Button { managingBots = true } label: { Image(systemName: "slider.horizontal.3") }
+                            .buttonStyle(PillButtonStyle())
+                            .accessibilityLabel(L.t("管理 Bot", "Manage bots"))
+                    }
+                }
+                .disabled(chat.busy)
+            }
         }
         .padding(.top, 30)
     }
@@ -151,7 +182,7 @@ struct ChatView: View {
                 Button { pickingModel = true } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "cpu").font(.system(size: 11))
-                        Text(chat.model.isEmpty ? L.t("选择模型", "Choose model") : chat.model)
+                        Text(chat.currentModel.isEmpty ? L.t("选择模型", "Choose model") : chat.currentModel)
                             .font(Theme.text(12.5, .medium)).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                     }
@@ -160,7 +191,10 @@ struct ChatView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(chat.model.isEmpty ? Theme.yellow : Theme.haze)
+                .foregroundStyle(chat.currentModel.isEmpty ? Theme.yellow : Theme.haze)
+                if let bot = chat.current?.bot {
+                    Text("\(bot.emoji) \(bot.displayName)").font(Theme.text(12.5)).foregroundStyle(Theme.haze).lineLimit(1)
+                }
                 Spacer()
                 if chat.current?.messages.isEmpty == false {
                     let used = chat.contextTokens
@@ -234,7 +268,11 @@ struct ChatView: View {
             }
         }
         .composerBox()
-        .sheet(isPresented: $pickingModel) { ModelPicker() }
+        .sheet(isPresented: $pickingModel) {
+            // In a chat this picks the chat's own model; "Default" goes back to the one in Settings.
+            ModelPicker(selected: chat.current == nil ? chat.model : chat.current?.modelOverride,
+                        defaultModel: chat.current == nil || chat.model.isEmpty ? nil : chat.model) { chat.setModel($0) }
+        }
         .fileImporter(isPresented: $importingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             do {
                 for url in try result.get() {
@@ -261,10 +299,11 @@ struct ChatView: View {
                     Button {
                         chat.currentID = conversation.id
                     } label: {
+                        let title = (conversation.bot.map { "\($0.emoji) " } ?? "") + conversation.displayTitle
                         if conversation.id == chat.currentID {
-                            Label(conversation.displayTitle, systemImage: "checkmark")
+                            Label(title, systemImage: "checkmark")
                         } else {
-                            Text(conversation.displayTitle)
+                            Text(title)
                         }
                     }
                 }
@@ -374,6 +413,11 @@ struct ApprovalCard: View {
 struct ModelPicker: View {
     @EnvironmentObject private var chat: ChatEngine
     @Environment(\.dismiss) private var dismiss
+    /// The model shown with a checkmark; nil means the default row.
+    let selected: String?
+    /// When set, a first row offers going back to this default (chooses nil).
+    var defaultModel: String?
+    let onChoose: (String?) -> Void
     @State private var search = ""
     @State private var loading = false
 
@@ -387,6 +431,16 @@ struct ModelPicker: View {
         NavigationStack {
             List {
                 let typed = search.trimmingCharacters(in: .whitespaces)
+                if let defaultModel, typed.isEmpty {
+                    Button { choose(nil) } label: {
+                        HStack {
+                            Label(L.t("跟随默认（\(defaultModel)）", "Default (\(defaultModel))"), systemImage: "arrow.uturn.backward")
+                            Spacer()
+                            if selected == nil { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                }
                 if !typed.isEmpty, !chat.models.contains(where: { $0.id == typed }) {
                     Button { choose(typed) } label: {
                         Label(L.t("使用“\(typed)”", "Use “\(typed)”"), systemImage: "keyboard")
@@ -403,7 +457,7 @@ struct ModelPicker: View {
                             Spacer()
                             Text(ChatProtocol.current.resolved(for: model.id) == .anthropic ? "Claude" : "OpenAI")
                                 .font(Theme.text(11)).foregroundStyle(Theme.haze)
-                            if model.id == chat.model { Image(systemName: "checkmark") }
+                            if model.id == selected { Image(systemName: "checkmark") }
                         }
                     }
                     .listRowBackground(Color.clear)
@@ -437,8 +491,8 @@ struct ModelPicker: View {
         .presentationDetents([.medium, .large])
     }
 
-    private func choose(_ id: String) {
-        chat.model = id
+    private func choose(_ id: String?) {
+        onChoose(id)
         dismiss()
     }
 }

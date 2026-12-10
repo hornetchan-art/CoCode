@@ -20,8 +20,13 @@ final class ChatEngine: ObservableObject {
     @Published private(set) var models: [AnthropicClient.Model] = []
     /// Why the model list couldn't be fetched (shown in Settings, not in the chat).
     @Published private(set) var modelsError: String?
+    /// The default model, set in Settings. A chat can pick its own (`Conversation.modelOverride`).
     @Published var model: String {
         didSet { UserDefaults.standard.set(model, forKey: "chatModel") }
+    }
+    /// Chat presets, in the order shown. Saved whenever they change.
+    @Published var bots: [Bot] {
+        didSet { Persistence.save(bots, to: "bots.json") }
     }
 
     let browser: BrowserController
@@ -38,6 +43,7 @@ final class ChatEngine: ObservableObject {
         self.browser = browser
         self.tasks = tasks
         model = UserDefaults.standard.string(forKey: "chatModel") ?? ""
+        bots = Persistence.load([Bot].self, from: "bots.json") ?? Bot.presets
         conversations = (Persistence.load([Conversation].self, from: "conversations.json") ?? [])
             .sorted { $0.updated > $1.updated }
         currentID = conversations.first?.id
@@ -46,12 +52,45 @@ final class ChatEngine: ObservableObject {
 
     var current: Conversation? { conversations.first { $0.id == currentID } }
 
-    func newConversation() {
-        if let current, current.messages.isEmpty { return }
+    /// The model the current chat uses.
+    var currentModel: String { current?.modelOverride ?? model }
+
+    /// The bot a new chat gets when none is picked: the built-in default, if it's still there.
+    var defaultBot: Bot? { bots.first { $0.id == Bot.defaultID } }
+
+    /// Starts a chat with `bot` (or the default bot). An empty current chat is reused.
+    func newConversation(bot: Bot? = nil) {
+        let bot = bot ?? defaultBot
+        if let current, current.messages.isEmpty {
+            mutate(current.id) { apply(bot, to: &$0) }
+            return
+        }
         var conversation = Conversation()
         conversation.model = model.isEmpty ? nil : model
+        apply(bot, to: &conversation)
         conversations.insert(conversation, at: 0)
         currentID = conversation.id
+    }
+
+    private func apply(_ bot: Bot?, to conversation: inout Conversation) {
+        conversation.bot = bot
+        conversation.modelOverride = bot?.model
+    }
+
+    /// Picks a model for the current chat, or the default when there's no chat yet.
+    /// Nil goes back to the default model.
+    func setModel(_ id: String?) {
+        guard let current else {
+            if let id { model = id }
+            return
+        }
+        mutate(current.id) { $0.modelOverride = id }
+    }
+
+    /// Puts back built-in presets the user deleted, keeping their own bots and edits.
+    func restorePresets() {
+        let missing = Bot.presets.filter { preset in !bots.contains { $0.id == preset.id } }
+        bots.append(contentsOf: missing)
     }
 
     func delete(_ id: UUID) {
@@ -131,7 +170,7 @@ final class ChatEngine: ObservableObject {
         if let previous = conversation.summary { prompt += "\n\nSummary of the part before this:\n\(previous)" }
         prompt += "\n\nConversation:\n" + conversation.transcript(from: conversation.summaryUpTo, to: cut)
         do {
-            let turn = try await client.stream(model: model, system: "You write faithful, compact conversation summaries.",
+            let turn = try await client.stream(model: conversation.modelOverride ?? model, system: "You write faithful, compact conversation summaries.",
                                                messages: [["role": "user", "content": .string(prompt)]], tools: [],
                                                maxTokens: 4000) { _ in }
             let text = turn.content.compactMap { $0["text"]?.stringValue }.joined(separator: "\n")
@@ -209,21 +248,26 @@ final class ChatEngine: ObservableObject {
             error = AnthropicError.noKey.localizedDescription
             return
         }
-        if model.isEmpty { await loadModels() }
-        guard !model.isEmpty else {
+        let override = conversations.first { $0.id == id }?.modelOverride
+        if override == nil, model.isEmpty { await loadModels() }
+        guard let activeModel = override ?? (model.isEmpty ? nil : model) else {
             error = L.t("没拿到模型列表（\(modelsError ?? "")）。请到“设置”里手动填一个模型名。",
                         "Couldn't get the model list (\(modelsError ?? "")). Type a model name in Settings.")
             return
         }
         error = nil
-        let hasVPS = tasks.currentServer != nil
-        let hasGitHub = GitHubClient() != nil
+        // Settings fixed when the chat started; chats from before bots behave as they did.
+        let bot = conversations.first { $0.id == id }?.bot
+        let allowed = bot?.tools ?? .all
+        let hasVPS = allowed.vps && tasks.currentServer != nil
+        let hasGitHub = allowed.github && GitHubClient() != nil
         let shortcutList = ShortcutBridge.shared.shortcuts
         let current = tasks.currentServer
         let serverList = ([current].compactMap { $0 } + tasks.servers.filter { $0.id != current?.id })
             .map { $0.name.isEmpty ? "\($0.user)@\($0.host)" : "\($0.name) (\($0.user)@\($0.host))" }
-        let tools = ToolDefinitions.browser + ToolDefinitions.shortcuts + (hasVPS ? ToolDefinitions.vps : [])
-            + (hasGitHub ? ToolDefinitions.github : [])
+        let tools = (allowed.browser ? ToolDefinitions.browser : []) + (allowed.shortcuts ? ToolDefinitions.shortcuts : [])
+            + (hasVPS ? ToolDefinitions.vps : []) + (hasGitHub ? ToolDefinitions.github : [])
+        let toolNames = Set(tools.compactMap { $0["name"]?.stringValue })
         let runner = ChatTools(browser: browser, tasks: tasks, ask: { [weak self] in await self?.ask($0, in: id) ?? false },
                                askSecret: { [weak self] in await self?.askSecret($0, in: id) })
 
@@ -233,14 +277,15 @@ final class ChatEngine: ObservableObject {
             streamingText = ""
             let reply: AssistantTurn
             do {
-                // The model picked in Settings applies to every chat, old ones included.
-            let activeModel = model
-            reply = try await client.stream(model: activeModel,
+                reply = try await client.stream(model: activeModel,
                                                 system: ToolDefinitions.systemPrompt(hasVPS: hasVPS, model: activeModel, shortcuts: shortcutList, hasGitHub: hasGitHub,
+                                                                                 hasBrowser: allowed.browser, hasShortcuts: allowed.shortcuts,
+                                                                                 botPrompt: bot?.systemPrompt,
                                                                                  vpsUser: tasks.currentServer?.user,
                                                                                  phoneKey: tasks.currentServer.map { _ in SSHKeys.publicKeyLine },
                                                                                  servers: serverList),
-                                                messages: conversation.apiMessages(), tools: tools) { [weak self] delta in
+                                                messages: conversation.apiMessages(), tools: tools,
+                                                temperature: bot?.temperature) { [weak self] delta in
                     self?.streamingText += delta
                 }
             } catch is CancellationError {
@@ -277,7 +322,14 @@ final class ChatEngine: ObservableObject {
                     results.append(["type": "tool_result", "tool_use_id": .string(toolID), "content": "Cancelled by the user.", "is_error": true])
                     continue
                 }
-                let (output, isError) = await runner.run(name: use["name"]?.stringValue ?? "", input: use["input"] ?? .null)
+                let name = use["name"]?.stringValue ?? ""
+                // A bot with tools turned off must not reach them, even if the model asks by name.
+                guard toolNames.contains(name) else {
+                    results.append(["type": "tool_result", "tool_use_id": .string(toolID),
+                                    "content": .string("Tool \(name) isn't available in this chat."), "is_error": true])
+                    continue
+                }
+                let (output, isError) = await runner.run(name: name, input: use["input"] ?? .null)
                 results.append(["type": "tool_result", "tool_use_id": .string(toolID), "content": output, "is_error": .bool(isError)])
             }
             // Every tool_use must get a tool_result, or the next request fails.

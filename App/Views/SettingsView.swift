@@ -20,6 +20,7 @@ struct SettingsView: View {
     @State private var editing: Server?
     @State private var copied = false
     @State private var crash = CrashLog.last
+    @State private var managingBots = false
 
     var body: some View {
         NavigationStack {
@@ -87,6 +88,14 @@ struct SettingsView: View {
                         Text(L.t("模型的上下文上限。对话用到 60% 时，较早的内容会自动压缩成摘要，最近两轮保留原文；旧的网页读取结果会自动缩短。手机上仍能看到完整记录。",
                                  "The model's context window. At 60%, older messages are summarized automatically and the last two exchanges stay verbatim; old page reads are shortened. The full history stays visible on the phone."))
                             .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    section("Bot") {
+                        Text(L.t("Bot 是对话的预设：提示词、模型、温度和能用的工具。新对话按住右上角的按钮可以选 Bot，直接点就用“默认助手”。",
+                                 "Bots are chat presets: instructions, model, temperature and which tools they may use. Hold the new-chat button to pick one; a plain tap uses Assistant."))
+                            .font(Theme.text(12.5)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                        Button(L.t("管理 Bot（\(chat.bots.count) 个）", "Manage bots (\(chat.bots.count))")) { managingBots = true }
+                            .buttonStyle(PillButtonStyle())
                     }
 
                     section(L.t("快捷指令", "Shortcuts")) {
@@ -229,6 +238,7 @@ struct SettingsView: View {
             }
             .pageStyle()
             .sheet(item: $editing) { server in ServerEditor(server: server) }
+            .sheet(isPresented: $managingBots) { BotList() }
             .tabDock()
         }
     }

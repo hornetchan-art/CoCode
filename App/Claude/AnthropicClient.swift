@@ -91,11 +91,14 @@ struct AnthropicClient {
     }
 
     /// Streams one assistant turn. `onText` gets text as it arrives.
+    /// `temperature` is left out of the request when nil, so the endpoint's default applies.
     func stream(model: String, system: String, messages: [JSONValue], tools: [JSONValue],
-                maxTokens: Int = 8192, onText: @escaping @MainActor (String) -> Void) async throws -> AssistantTurn
+                maxTokens: Int = 8192, temperature: Double? = nil,
+                onText: @escaping @MainActor (String) -> Void) async throws -> AssistantTurn
     {
         if ChatProtocol.current.resolved(for: model) == .openai {
-            return try await streamOpenAI(model: model, system: system, messages: messages, tools: tools, onText: onText)
+            return try await streamOpenAI(model: model, system: system, messages: messages, tools: tools,
+                                          temperature: temperature, onText: onText)
         }
         var body: [String: JSONValue] = [
             "model": .string(model),
@@ -105,6 +108,7 @@ struct AnthropicClient {
             "stream": .bool(true),
         ]
         if !tools.isEmpty { body["tools"] = .array(tools) }
+        if let temperature { body["temperature"] = .number((temperature * 100).rounded() / 100) }
         let request = request("v1/messages", method: "POST", body: try JSONValue.object(body).encoded())
 
         let (bytes, response) = try await URLSession.shared.bytes(for: request)
@@ -130,7 +134,7 @@ struct AnthropicClient {
 
     /// One turn through /v1/chat/completions, for GPT, Gemini, DeepSeek and the like.
     private func streamOpenAI(model: String, system: String, messages: [JSONValue], tools: [JSONValue],
-                              onText: @escaping @MainActor (String) -> Void) async throws -> AssistantTurn
+                              temperature: Double?, onText: @escaping @MainActor (String) -> Void) async throws -> AssistantTurn
     {
         var body: [String: JSONValue] = [
             "model": .string(model),
@@ -138,6 +142,7 @@ struct AnthropicClient {
             "stream": .bool(true),
         ]
         if !tools.isEmpty { body["tools"] = .array(OpenAIAdapter.tools(tools)) }
+        if let temperature { body["temperature"] = .number((temperature * 100).rounded() / 100) }
         var request = request("v1/chat/completions", method: "POST", body: try JSONValue.object(body).encoded())
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 

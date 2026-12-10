@@ -2,7 +2,7 @@
 
 An iPhone app for chatting with Claude and getting work done, in the look of [VISION-Ping](https://github.com/hornetchan-art/VISION-Ping) and [Vpin](https://github.com/hornetchan-art/Vpin):
 
-- **Chat** like OpenCat: the Anthropic Messages API with your own key, streaming, Markdown and code blocks, images, model picker.
+- **Chat** like OpenCat: the Anthropic Messages API with your own key, streaming, Markdown and code blocks, images, a model picker per chat, and bots: presets with their own instructions, model, temperature and tools (hold the new-chat button to pick one).
 - **In-app browser** that the chat can drive: open pages, read them, click, type, scroll, take screenshots. You watch it happen and approve risky steps.
 - **Claude Code on your VPS over SSH**: start a task in a folder on the server, watch it live, approve its tool calls from the phone, follow up in the same session. It keeps running when you close the app. While it works you can add messages, interrupt it, or change its permission level; you answer its questions and approve its plans on the phone, attach photos and files, use slash commands and skills, pick the effort level, and follow its todo list.
 - **Browsers for VPS tasks**: a Chrome on the VPS (Playwright MCP, headed in a virtual display), or Chrome on your own Mac through an SSH tunnel.

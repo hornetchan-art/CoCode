@@ -10,6 +10,11 @@ struct Conversation: Codable, Identifiable, Hashable {
     /// Summary that stands in for messages[0..<summaryUpTo] when talking to the model.
     var summary: String?
     var summaryUpTo = 0
+    /// The bot this chat started with, copied so later edits to the bot don't change it.
+    var bot: Bot?
+    /// The model picked for this chat; nil uses the one in Settings. `model` above is
+    /// an older field that was written but never used, so it's left alone.
+    var modelOverride: String?
 
     init() {}
 
@@ -23,6 +28,9 @@ struct Conversation: Codable, Identifiable, Hashable {
         updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? Date()
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
         summaryUpTo = try c.decodeIfPresent(Int.self, forKey: .summaryUpTo) ?? 0
+        // A bot that can't be read only drops the bot, not the whole chat list.
+        bot = (try? c.decodeIfPresent(Bot.self, forKey: .bot)) ?? nil
+        modelOverride = try c.decodeIfPresent(String.self, forKey: .modelOverride)
     }
 
     var displayTitle: String { title.isEmpty ? L.t("新对话", "New chat") : title }
