@@ -24,7 +24,8 @@ in the app is ever interpreted by the shell):
   cocode-run answer <id> <req> <b64json>   {allow: bool, message?, updatedInput?, mode?, signature?}
   cocode-run stop <id>
   cocode-run list
-  cocode-run delete <id>
+  cocode-run delete <id>           also removes the uploads its last run used
+  cocode-run prune <days>         deletes tasks that ended over <days> days ago
   cocode-run ls <b64path>         directories under a path, for the folder picker
   cocode-run file <id> <name>     base64 of a file in files/ (screenshots)
   cocode-run setenv [<b64json>]   base64 JSON on stdin (or as the argument); sets the
@@ -45,11 +46,19 @@ import sys
 import time
 
 # Bump when the app depends on a change here; the app updates older copies.
-VERSION = 8
+VERSION = 9
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".cocode")
 TASKS = os.path.join(ROOT, "tasks")
 UPLOADS = os.path.join(ROOT, "uploads")
+JOBS = os.path.join(ROOT, "jobs")
+HOUSEKEEPING_STAMP = os.path.join(ROOT, ".housekeeping")
+# Uploads are read when their message is handled; job logs are checked within minutes.
+# Both are removed after this long. Tasks themselves are only removed by delete or prune.
+KEEP_UPLOADS_DAYS = 14
+KEEP_JOBS_DAYS = 14
+# supervisor.log is appended to on every run; past this size only its tail is kept.
+MAX_SUPERVISOR_LOG = 1024 * 1024
 BIN = os.path.join(ROOT, "bin")
 ENV_FILE = os.path.join(ROOT, "env")
 BROWSER_PROFILE = os.path.join(ROOT, "browser-profile")
@@ -327,7 +336,9 @@ def launch(directory, meta, prompt, attachments=()):
     with open(os.path.join(directory, "prompt.txt"), "w", encoding="utf-8") as f:
         f.write(prompt)
     write_json(os.path.join(directory, "attachments.json"), list(attachments))
-    log = open(os.path.join(directory, "supervisor.log"), "ab")
+    log_path = os.path.join(directory, "supervisor.log")
+    trim_log(log_path)
+    log = open(log_path, "ab")
     process = subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "_supervise", meta["id"]],
         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -335,6 +346,90 @@ def launch(directory, meta, prompt, attachments=()):
     )
     meta["pid"] = process.pid
     write_json(os.path.join(directory, "meta.json"), meta)
+
+
+def trim_log(path, limit=MAX_SUPERVISOR_LOG):
+    """Keeps the newest quarter of a log that grew past `limit`."""
+    try:
+        if os.path.getsize(path) <= limit:
+            return
+        with open(path, "rb") as f:
+            f.seek(-(limit // 4), os.SEEK_END)
+            tail = f.read()
+        with open(path, "wb") as f:
+            f.write(b"[older output removed]\n" + tail)
+    except OSError:
+        pass
+
+
+def tree_size(path):
+    total = 0
+    for parent, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(parent, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def remove_uploads(paths):
+    """Removes the upload folders (~/.cocode/uploads/<random>/) holding these files."""
+    root = os.path.realpath(UPLOADS) + os.sep
+    freed = 0
+    for path in paths if isinstance(paths, list) else []:
+        if not isinstance(path, str):
+            continue
+        real = os.path.realpath(path)
+        if not real.startswith(root):
+            continue
+        folder = os.path.join(root, real[len(root):].split(os.sep)[0])
+        if os.path.isdir(folder) and not os.path.islink(folder):
+            freed += tree_size(folder)
+            shutil.rmtree(folder, ignore_errors=True)
+    return freed
+
+
+def housekeeping(now=None):
+    """At most twice a day: removes old uploads and finished background jobs' files."""
+    now = now or time.time()
+    try:
+        if now - os.path.getmtime(HOUSEKEEPING_STAMP) < 12 * 3600:
+            return
+    except OSError:
+        pass
+    try:
+        with open(HOUSEKEEPING_STAMP, "w") as f:
+            f.write(str(int(now)))
+    except OSError:
+        return
+    try:
+        for name in os.listdir(UPLOADS):
+            folder = os.path.join(UPLOADS, name)
+            if os.path.isdir(folder) and not os.path.islink(folder) \
+                    and now - os.path.getmtime(folder) > KEEP_UPLOADS_DAYS * 86400:
+                shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+    try:
+        names = os.listdir(JOBS)
+    except OSError:
+        names = []
+    for name in names:
+        # A job is <id>.sh, .log, .pid and, once it ended, .sh.status.
+        if not name.endswith(".sh.status"):
+            continue
+        job = name[:-len(".sh.status")]
+        try:
+            if now - os.path.getmtime(os.path.join(JOBS, name)) <= KEEP_JOBS_DAYS * 86400:
+                continue
+        except OSError:
+            continue
+        for suffix in (".sh", ".log", ".pid", ".sh.status"):
+            try:
+                os.remove(os.path.join(JOBS, job + suffix))
+            except OSError:
+                pass
 
 
 def cmd_start(arg):
@@ -980,6 +1075,18 @@ def cmd_list():
             result.append(item)
     result.sort(key=lambda m: m.get("updated") or m.get("created") or 0, reverse=True)
     out(result)
+    try:
+        housekeeping()
+    except Exception:
+        pass
+
+
+def delete_task(directory):
+    """Removes a task folder and the uploads its last run used; returns bytes freed."""
+    freed = remove_uploads(read_json(os.path.join(directory, "attachments.json"), []))
+    freed += tree_size(directory)
+    shutil.rmtree(directory, ignore_errors=True)
+    return freed
 
 
 def cmd_delete(task_id):
@@ -987,8 +1094,33 @@ def cmd_delete(task_id):
     meta = read_json(os.path.join(directory, "meta.json"))
     if meta and current_status(meta) in ("running", "waiting"):
         fail("stop the task first")
-    shutil.rmtree(directory, ignore_errors=True)
+    delete_task(directory)
     out({"ok": True})
+
+
+def cmd_prune(days):
+    """Deletes tasks that ended more than `days` days ago. Running or waiting ones stay."""
+    try:
+        days = float(days)
+    except ValueError:
+        fail("usage: cocode-run prune <days>", 2)
+    if days < 1:
+        fail("days must be at least 1")
+    cutoff = time.time() - days * 86400
+    deleted, freed = 0, 0
+    try:
+        names = os.listdir(TASKS)
+    except OSError:
+        names = []
+    for name in names:
+        directory = os.path.join(TASKS, name)
+        meta = read_json(os.path.join(directory, "meta.json"))
+        if not meta or current_status(meta) in ("running", "waiting"):
+            continue
+        if (meta.get("updated") or meta.get("created") or time.time()) < cutoff:
+            freed += delete_task(directory)
+            deleted += 1
+    out({"ok": True, "deleted": deleted, "freed": freed})
 
 
 def cmd_ls(arg):
@@ -1130,12 +1262,12 @@ def main():
     commands = {
         ("version", 0): cmd_version, ("start", 1): cmd_start, ("follow", 1): cmd_follow, ("send", 1): cmd_send,
         ("_supervise", 1): cmd_supervise, ("poll", 2): cmd_poll, ("poll", 3): cmd_poll, ("answer", 3): cmd_answer,
-        ("stop", 1): cmd_stop, ("list", 0): cmd_list, ("delete", 1): cmd_delete,
+        ("stop", 1): cmd_stop, ("list", 0): cmd_list, ("delete", 1): cmd_delete, ("prune", 1): cmd_prune,
         ("ls", 1): cmd_ls, ("file", 2): cmd_file, ("setenv", 0): cmd_setenv, ("setenv", 1): cmd_setenv,
         ("clone", 0): cmd_clone, ("clone", 1): cmd_clone,
     }
     if not args or (args[0], len(args) - 1) not in commands:
-        fail("usage: cocode-run version|start|follow|send|poll|answer|stop|list|delete|ls|file|clone", 2)
+        fail("usage: cocode-run version|start|follow|send|poll|answer|stop|list|delete|prune|ls|file|clone", 2)
     commands[(args[0], len(args) - 1)](*args[1:])
 
 

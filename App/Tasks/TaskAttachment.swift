@@ -8,6 +8,11 @@ struct TaskAttachment: Identifiable {
     var data: Data
     var thumbnail: UIImage?
 
+    init(name: String, data: Data) {
+        self.name = name
+        self.data = data
+    }
+
     /// Photos are downscaled to 1568 px on the long side (what Claude reads) and sent as JPEG.
     init?(image: UIImage, name: String? = nil) {
         let resized = Self.downscaled(image)

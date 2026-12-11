@@ -14,6 +14,7 @@ struct CoCodeApp: App {
         _browser = StateObject(wrappedValue: browser)
         _tasks = StateObject(wrappedValue: tasks)
         _chat = StateObject(wrappedValue: ChatEngine(browser: browser, tasks: tasks))
+        TaskNotifier.center = tasks
         Self.styleBars()
     }
 
@@ -24,9 +25,13 @@ struct CoCodeApp: App {
                 .environmentObject(tasks)
                 .environmentObject(chat)
                 .environmentObject(ShortcutBridge.shared)
-                // Shortcuts reports back through cocode://shortcut/…
-                .onOpenURL { ShortcutBridge.shared.handle($0) }
+                // Shortcuts reports back through cocode://shortcut/…; shared bots come as cocode://bot?d=…
+                .onOpenURL { url in
+                    if !ShortcutBridge.shared.handle(url) { _ = chat.open(url) }
+                }
         }
+        // iOS wakes the app now and then to check VPS tasks (Settings → Notifications).
+        .backgroundTask(.appRefresh(TaskNotifier.refreshID)) { await TaskNotifier.check() }
     }
 
     private static func styleBars() {
@@ -67,8 +72,20 @@ struct RootView: View {
         .background(Theme.page.ignoresSafeArea())
         .onChange(of: phase) { _, now in
             if now == .active { Task { await tasks.refresh() } }
+            // Chats are written a moment after each change; don't lose that moment on suspend.
+            if now == .background {
+                chat.flush()
+                TaskNotifier.schedule()
+            }
         }
         .onAppear { KeyboardDismiss.shared.install() }
+        // A shared bot is shown in full before it's added: its instructions go to the model.
+        .sheet(item: $chat.incomingBot) { bot in
+            BotForm(bot: bot, title: L.t("添加分享的 Bot", "Add a shared bot")) { saved in
+                chat.bots.append(saved)
+                tab = .chat
+            }
+        }
         .task {
             KeyboardDismiss.shared.install()
             await tasks.refresh()

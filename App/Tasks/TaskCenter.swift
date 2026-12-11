@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Servers, their SSH sessions, and the Claude Code tasks running on them.
 @MainActor
@@ -228,6 +229,9 @@ final class TaskCenter: ObservableObject {
         do {
             try await ensureScripts(server, runner)
             tasks = try await runner.list()
+            // What the user has seen. A background check records what it notified about itself,
+            // so a refresh started by a background launch mustn't hide changes from it.
+            if UIApplication.shared.applicationState != .background { TaskNotifier.remember(tasks) }
             lastError = nil
             await recordHostKey(for: server)
         } catch {
@@ -344,6 +348,15 @@ final class TaskCenter: ObservableObject {
         await refresh()
     }
 
+    /// Deletes the current server's tasks that ended more than `days` days ago.
+    func prune(days: Int) async throws -> RemoteRunner.PruneResult {
+        let (server, runner) = try currentRunner()
+        try await ensureScripts(server, runner)
+        let result = try await runner.prune(days: days)
+        await refresh()
+        return result
+    }
+
     func folders(at path: String) async throws -> FolderListing {
         try await currentRunner().1.folders(at: path)
     }
@@ -360,7 +373,10 @@ final class TaskCenter: ObservableObject {
 
     /// Status and Claude Code's latest words, for the chat's vps_task_status tool.
     func statusReport(id: String) async throws -> String {
-        var offset = 0
+        // Only the newest 128 KB: enough for the last rows, without downloading a long
+        // log from the start. Servers before cocode-run 6 ignore the negative offset and
+        // start at 0, which the loop below still handles.
+        var offset = -128 * 1024
         var transcript = TaskTranscript()
         var result: PollResult
         repeat {

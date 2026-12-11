@@ -5,6 +5,9 @@ import SwiftUI
 struct TasksView: View {
     @EnvironmentObject private var tasks: TaskCenter
     @State private var showingNew = false
+    /// Days picked in the clean-up menu, waiting for confirmation.
+    @State private var pruneDays: Int?
+    @State private var pruneNotice: String?
 
     var body: some View {
         NavigationStack {
@@ -24,6 +27,9 @@ struct TasksView: View {
                     if let error = tasks.lastError {
                         Text(error).font(Theme.text(13)).foregroundStyle(Theme.pink).fixedSize(horizontal: false, vertical: true)
                     }
+                    if let pruneNotice {
+                        Text(pruneNotice).font(Theme.text(13)).foregroundStyle(Theme.haze).fixedSize(horizontal: false, vertical: true)
+                    }
                     ForEach(tasks.tasks) { task in
                         NavigationLink(value: task.id) { TaskRow(task: task) }.buttonStyle(.plain)
                     }
@@ -36,6 +42,23 @@ struct TasksView: View {
             .pageStyle()
             .navigationDestination(for: String.self) { id in TaskDetailView(id: id, center: tasks) }
             .sheet(isPresented: $showingNew) { NewTaskSheet() }
+            .confirmationDialog(L.t("删除 \(pruneDays ?? 0) 天前结束的任务记录？正在运行的不受影响，代码改动也不会撤销。",
+                                    "Delete the records of tasks that ended over \(pruneDays ?? 0) days ago? Running tasks stay, and code changes aren't undone."),
+                                isPresented: Binding(get: { pruneDays != nil }, set: { if !$0 { pruneDays = nil } }),
+                                titleVisibility: .visible) {
+                Button(L.t("删除", "Delete"), role: .destructive) {
+                    guard let days = pruneDays else { return }
+                    Task {
+                        do {
+                            let result = try await tasks.prune(days: days)
+                            let mb = String(format: "%.1f", Double(result.freed) / 1_048_576)
+                            pruneNotice = L.t("删了 \(result.deleted) 个任务，腾出 \(mb) MB。", "Deleted \(result.deleted) tasks, freed \(mb) MB.")
+                        } catch {
+                            pruneNotice = error.localizedDescription
+                        }
+                    }
+                }
+            }
             .task { await tasks.refresh() }
             .tabDock()
         }
@@ -46,6 +69,17 @@ struct TasksView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(L.t("任务", "Tasks")).font(Theme.display(34)).kerning(-0.6)
                 Spacer()
+                Menu {
+                    Section(L.t("清理结束的旧任务", "Clean up ended tasks")) {
+                        ForEach([7, 30, 90], id: \.self) { days in
+                            Button(L.t("\(days) 天前的", "Older than \(days) days")) { pruneDays = days }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 20)).foregroundStyle(Theme.haze)
+                }
+                .disabled(tasks.currentServer == nil || tasks.tasks.isEmpty)
+                .accessibilityLabel(L.t("更多", "More"))
                 Button(L.t("新任务", "New task")) { showingNew = true }
                     .buttonStyle(PillButtonStyle(filled: true))
                     .disabled(tasks.currentServer == nil)

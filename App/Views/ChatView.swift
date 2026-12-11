@@ -14,6 +14,11 @@ struct ChatView: View {
     @State private var files: [TaskAttachment] = []
     @State private var importingFile = false
     @State private var pickingModel = false
+    @State private var managingBots = false
+    @State private var listingChats = false
+    @State private var renaming = false
+    @State private var newTitle = ""
+    @State private var sharing: SharedText?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -34,10 +39,36 @@ struct ChatView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { conversationMenu }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { chat.newConversation() } label: { Image(systemName: "square.and.pencil") }
-                        .disabled(chat.busy)
+                    // Tap starts a chat with the default bot; hold to pick another.
+                    Menu {
+                        ForEach(chat.bots) { bot in
+                            Button("\(bot.emoji) \(bot.displayName)") { chat.newConversation(bot: bot) }
+                        }
+                        Divider()
+                        Button { managingBots = true } label: {
+                            Label(L.t("管理 Bot…", "Manage bots…"), systemImage: "slider.horizontal.3")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    } primaryAction: {
+                        chat.newConversation()
+                    }
+                    .disabled(chat.busy)
+                    .accessibilityLabel(L.t("新对话", "New chat"))
                 }
             }
+            .sheet(isPresented: $managingBots) { BotList() }
+            .sheet(isPresented: $listingChats) { ConversationList() }
+            .sheet(item: $sharing) { shared in ActivityView(items: [shared.text]) }
+            .alert(L.t("重命名对话", "Rename chat"), isPresented: $renaming) {
+                TextField(L.t("标题", "Title"), text: $newTitle)
+                Button(L.t("保存", "Save")) { if let id = chat.currentID { chat.rename(id, to: newTitle) } }
+                Button(L.t("取消", "Cancel"), role: .cancel) {}
+            }
+            // A light tap when a reply is done, a warning when something needs the user's OK.
+            .sensoryFeedback(.success, trigger: chat.busy) { old, new in old && !new && chat.error == nil }
+            .sensoryFeedback(.warning, trigger: chat.pendingApproval?.id) { _, new in new != nil }
+            .sensoryFeedback(.error, trigger: chat.error) { _, new in new != nil }
         }
     }
 
@@ -47,23 +78,26 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if rows.isEmpty && chat.streamingText.isEmpty {
+                    if chat.currentRows.isEmpty {
                         emptyState
                     }
-                    ForEach(rows) { row in
+                    ForEach(chat.currentRows) { row in
                         rowView(row).id(row.id)
                     }
-                    if !chat.streamingText.isEmpty {
-                        MarkdownText(text: chat.streamingText).id("streaming")
-                    } else if chat.busy {
-                        HStack(spacing: 8) {
-                            StatusDot(busy: true)
-                            Text(chat.compacting ? L.t("正在压缩上下文", "Compacting context") : (browser.activity ?? L.t("思考中", "Thinking"))).font(Theme.text(13)).foregroundStyle(Theme.haze)
-                        }
-                        .id("busy")
+                    if chat.canRedo, !chat.currentRows.isEmpty {
+                        redoBar
+                    }
+                    // Compaction from the menu has no respondingID; it's for the chat that was open.
+                    if chat.respondingID == nil || chat.respondingID == chat.currentID {
+                        StreamingRow(stream: chat.stream, busy: chat.busy, proxy: proxy,
+                                     status: chat.compacting ? L.t("正在压缩上下文", "Compacting context") : (browser.activity ?? L.t("思考中", "Thinking")))
                     }
                     if let error = chat.error {
                         Text(error).font(Theme.text(13)).foregroundStyle(Theme.pink).fixedSize(horizontal: false, vertical: true)
+                        if chat.stoppedEarly, !chat.busy {
+                            Button(L.t("继续", "Continue")) { chat.send(L.t("继续", "Continue")) }
+                                .buttonStyle(PillButtonStyle())
+                        }
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -80,13 +114,10 @@ struct ChatView: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
-            .onChange(of: rows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
-            .onChange(of: chat.streamingText) { _, _ in proxy.scrollTo("bottom") }
+            .onChange(of: chat.currentRows.count) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             .onChange(of: chat.pendingApproval?.id) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
         }
     }
-
-    private var rows: [ChatRow] { chat.current.map(ChatRow.rows(for:)) ?? [] }
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -101,8 +132,52 @@ struct ChatView: View {
                     .font(Theme.text(14, .medium))
                     .foregroundStyle(Theme.yellow)
             }
+            if !chat.bots.isEmpty {
+                Text(L.t("用哪个 Bot", "Bot")).font(Theme.text(12.5)).foregroundStyle(Theme.haze).padding(.top, 8)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(chat.bots) { bot in
+                            Button("\(bot.emoji) \(bot.displayName)") { chat.newConversation(bot: bot) }
+                                .buttonStyle(PillButtonStyle(filled: chat.current?.bot?.id == bot.id))
+                        }
+                        Button { managingBots = true } label: { Image(systemName: "slider.horizontal.3") }
+                            .buttonStyle(PillButtonStyle())
+                            .accessibilityLabel(L.t("管理 Bot", "Manage bots"))
+                    }
+                }
+                .disabled(chat.busy)
+            }
         }
         .padding(.top, 30)
+    }
+
+    /// Under the last reply: copy it, ask again, or edit the last message and resend.
+    private var redoBar: some View {
+        HStack(spacing: 18) {
+            // Only when the reply is the last row; after a failed request it would be an older one.
+            if case let .assistant(_, text)? = chat.currentRows.last {
+                Button { UIPasteboard.general.string = text } label: {
+                    Label(L.t("复制", "Copy"), systemImage: "doc.on.doc")
+                }
+            }
+            Button { chat.regenerate() } label: {
+                Label(L.t("重新回答", "Regenerate"), systemImage: "arrow.clockwise")
+            }
+            Button {
+                guard let back = chat.takeBackLastMessage() else { return }
+                draft = back.text
+                images = back.images
+                files = back.files
+                focused = true
+            } label: {
+                Label(L.t("编辑上一条", "Edit last message"), systemImage: "pencil")
+            }
+        }
+        .labelStyle(.titleAndIcon)
+        .font(Theme.text(12.5))
+        .foregroundStyle(Theme.haze)
+        .buttonStyle(.plain)
+        .padding(.top, -4)
     }
 
     @ViewBuilder
@@ -128,7 +203,7 @@ struct ChatView: View {
                 .background(RoundedRectangle(cornerRadius: 14).fill(Theme.ink))
             }
         case let .assistant(_, text):
-            MarkdownText(text: text)
+            MarkdownText(text: text).equatable()
         case let .marker(_, text):
             HStack(spacing: 8) {
                 Rectangle().fill(Theme.faint).frame(height: 1)
@@ -151,7 +226,7 @@ struct ChatView: View {
                 Button { pickingModel = true } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "cpu").font(.system(size: 11))
-                        Text(chat.model.isEmpty ? L.t("选择模型", "Choose model") : chat.model)
+                        Text(chat.currentModel.isEmpty ? L.t("选择模型", "Choose model") : chat.currentModel)
                             .font(Theme.text(12.5, .medium)).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                     }
@@ -160,7 +235,10 @@ struct ChatView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(chat.model.isEmpty ? Theme.yellow : Theme.haze)
+                .foregroundStyle(chat.currentModel.isEmpty ? Theme.yellow : Theme.haze)
+                if let bot = chat.current?.bot {
+                    Text("\(bot.emoji) \(bot.displayName)").font(Theme.text(12.5)).foregroundStyle(Theme.haze).lineLimit(1)
+                }
                 Spacer()
                 if chat.current?.messages.isEmpty == false {
                     let used = chat.contextTokens
@@ -234,7 +312,11 @@ struct ChatView: View {
             }
         }
         .composerBox()
-        .sheet(isPresented: $pickingModel) { ModelPicker() }
+        .sheet(isPresented: $pickingModel) {
+            // In a chat this picks the chat's own model; "Default" goes back to the one in Settings.
+            ModelPicker(selected: chat.current == nil ? chat.model : chat.current?.modelOverride,
+                        defaultModel: chat.current == nil || chat.model.isEmpty ? nil : chat.model) { chat.setModel($0) }
+        }
         .fileImporter(isPresented: $importingFile, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             do {
                 for url in try result.get() {
@@ -256,20 +338,36 @@ struct ChatView: View {
 
     private var conversationMenu: some View {
         Menu {
-            Section(L.t("对话", "Chats")) {
-                ForEach(chat.conversations.prefix(30)) { conversation in
+            Section(L.t("最近的对话", "Recent chats")) {
+                ForEach(chat.conversations.prefix(8)) { conversation in
                     Button {
                         chat.currentID = conversation.id
                     } label: {
+                        let title = (conversation.bot.map { "\($0.emoji) " } ?? "") + conversation.displayTitle
                         if conversation.id == chat.currentID {
-                            Label(conversation.displayTitle, systemImage: "checkmark")
+                            Label(title, systemImage: "checkmark")
                         } else {
-                            Text(conversation.displayTitle)
+                            Text(title)
                         }
                     }
                 }
             }
-            if let id = chat.currentID {
+            Button { listingChats = true } label: {
+                Label(L.t("所有对话、搜索和备份…", "All chats, search and backup…"), systemImage: "magnifyingglass")
+            }
+            if let id = chat.currentID, let current = chat.current {
+                Section {
+                    if let usage = current.usageText {
+                        Text(usage)
+                    }
+                    Button { newTitle = current.title; renaming = true } label: {
+                        Label(L.t("重命名", "Rename"), systemImage: "pencil")
+                    }
+                    Button { sharing = SharedText(text: current.markdown()) } label: {
+                        Label(L.t("导出为 Markdown", "Export as Markdown"), systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(current.messages.isEmpty)
+                }
                 Button { chat.compactNow() } label: {
                     Label(L.t("压缩上下文", "Compact context"), systemImage: "arrow.down.right.and.arrow.up.left")
                 }
@@ -284,161 +382,24 @@ struct ChatView: View {
     }
 }
 
-/// A collapsed tool call; tap to see the result.
-struct ToolRow: View {
-    let name: String
-    let summary: String
-    let result: String?
-    let isError: Bool
-    let image: String?
-    var onOpen: () -> Void = {}
-    @State private var open = false
+/// The reply while it streams, or what the assistant is doing. It watches the stream on its
+/// own, so the rest of the chat isn't redrawn for every few tokens.
+private struct StreamingRow: View {
+    @ObservedObject var stream: StreamingText
+    let busy: Bool
+    let proxy: ScrollViewProxy
+    let status: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button { withAnimation(.snappy) { open.toggle() } } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: icon).font(.system(size: 12)).foregroundStyle(isError ? Theme.pink : Theme.haze)
-                    Text(summary).font(Theme.mono(12.5)).lineLimit(open ? nil : 1).foregroundStyle(Theme.haze)
-                    Spacer(minLength: 0)
-                    if result == nil { ProgressView().controlSize(.mini).tint(Theme.haze) }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if let image { Base64Image(data: image, maxHeight: open ? 400 : 120) }
-            if open, let result, !result.isEmpty {
-                SelectableText(String(result.prefix(4000)), size: 11.5, mono: true, color: isError ? Theme.pink : Theme.haze)
-                Button(L.t("打开", "Open"), action: onOpen).buttonStyle(PillButtonStyle())
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.faint, lineWidth: 1))
-    }
-
-    private var icon: String {
-        if name == "run_shortcut" { return "square.stack.3d.up" }
-        if name.hasPrefix("github_") { return "chevron.left.forwardslash.chevron.right" }
-        if name.hasPrefix("browser_") { return "safari" }
-        if name.hasPrefix("vps_") { return "terminal" }
-        return "wrench.and.screwdriver"
-    }
-}
-
-/// "May the assistant do this?" with allow and deny.
-struct ApprovalCard: View {
-    let prompt: ApprovalPrompt
-    let onAnswer: (ApprovalDecision, String?) -> Void
-    @State private var secret = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        if !stream.text.isEmpty {
+            MarkdownText(text: stream.text)
+                .onAppear { proxy.scrollTo("bottom") }
+                .onChange(of: stream.text) { _, _ in proxy.scrollTo("bottom") }
+        } else if busy {
             HStack(spacing: 8) {
-                StatusDot(color: Theme.yellow, busy: true)
-                Text(L.t("需要你确认：", "Needs your OK: ") + prompt.title).font(Theme.display(15))
-            }
-            ScrollView {
-                Text(prompt.detail).font(["vps_run_command", "vps_write_file", "vps_read_file"].contains { (prompt.alwaysKey ?? "").hasPrefix($0) } ? Theme.mono(13) : Theme.text(14)).frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            }
-            .frame(maxHeight: 160)
-            if let warning = prompt.warning {
-                Text(warning).font(Theme.text(13)).foregroundStyle(Theme.orange)
-            }
-            if let label = prompt.secretLabel {
-                SecureField(label, text: $secret)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .textContentType(.password).fieldStyle()
-                Text(L.t("直接发到服务器，AI 看不到。", "Goes straight to the server; the AI never sees it."))
-                    .font(Theme.text(12)).foregroundStyle(Theme.haze)
-            }
-            HStack {
-                Button(L.t("不行", "Deny")) { onAnswer(.deny, nil) }.buttonStyle(PillButtonStyle())
-                Button(prompt.secretLabel == nil ? L.t("可以", "Allow") : L.t("发送", "Send")) {
-                    onAnswer(.allow, prompt.secretLabel == nil ? nil : secret)
-                }
-                .buttonStyle(PillButtonStyle(filled: true))
-                if prompt.alwaysKey != nil {
-                    Button(L.t("这个对话都允许", "Allow for this chat")) { onAnswer(.allowForChat, nil) }.buttonStyle(PillButtonStyle())
-                }
+                StatusDot(busy: true)
+                Text(status).font(Theme.text(13)).foregroundStyle(Theme.haze)
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.deep))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.yellow.opacity(0.6), lineWidth: 1))
-    }
-}
-
-/// Searchable model list; a typed name can be used even if it isn't listed.
-struct ModelPicker: View {
-    @EnvironmentObject private var chat: ChatEngine
-    @Environment(\.dismiss) private var dismiss
-    @State private var search = ""
-    @State private var loading = false
-
-    private var filtered: [AnthropicClient.Model] {
-        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return chat.models }
-        return chat.models.filter { $0.id.lowercased().contains(q) || $0.name.lowercased().contains(q) }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                let typed = search.trimmingCharacters(in: .whitespaces)
-                if !typed.isEmpty, !chat.models.contains(where: { $0.id == typed }) {
-                    Button { choose(typed) } label: {
-                        Label(L.t("使用“\(typed)”", "Use “\(typed)”"), systemImage: "keyboard")
-                    }
-                    .listRowBackground(Theme.wash)
-                }
-                ForEach(filtered) { model in
-                    Button { choose(model.id) } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.name).font(Theme.text(15))
-                                if model.name != model.id { Text(model.id).font(Theme.mono(11.5)).foregroundStyle(Theme.haze) }
-                            }
-                            Spacer()
-                            Text(ChatProtocol.current.resolved(for: model.id) == .anthropic ? "Claude" : "OpenAI")
-                                .font(Theme.text(11)).foregroundStyle(Theme.haze)
-                            if model.id == chat.model { Image(systemName: "checkmark") }
-                        }
-                    }
-                    .listRowBackground(Color.clear)
-                }
-                if chat.models.isEmpty {
-                    Text(chat.modelsError.map { L.t("拿不到模型列表：", "Couldn't fetch models: ") + $0 }
-                         ?? L.t("还没有模型列表。可以直接在上面输入模型名。", "No model list yet. Type a model name above."))
-                        .font(Theme.text(13)).foregroundStyle(Theme.haze)
-                        .listRowBackground(Color.clear)
-                }
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: L.t("搜索或输入模型名", "Search or type a model name"))
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .pageStyle()
-            .foregroundStyle(Theme.ink)
-            .navigationTitle(L.t("模型", "Model"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(L.t("关闭", "Close")) { dismiss() } }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { loading = true; Task { await chat.loadModels(); loading = false } } label: {
-                        if loading { ProgressView() } else { Image(systemName: "arrow.clockwise") }
-                    }
-                }
-            }
-            .task { if chat.models.isEmpty { await chat.loadModels() } }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private func choose(_ id: String) {
-        chat.model = id
-        dismiss()
     }
 }

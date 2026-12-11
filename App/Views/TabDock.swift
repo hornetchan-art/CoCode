@@ -35,10 +35,19 @@ extension View {
     }
 }
 
+/// Dock settings, kept outside the generic `TabDock` so Settings can name them.
+enum DockSettings {
+    /// UserDefaults key: whether the browser page's dock uses live blur.
+    static let browserBlurKey = "dockBlurOverBrowser"
+}
+
 /// The tab row, drawn inside the same rounded box as the screen's composer.
 struct TabDock<Above: View, Composer: View>: View {
     @Environment(\.tabSelection) private var selection
     @EnvironmentObject private var tasks: TaskCenter
+    /// Settings → Browser. Live blur over the web view once crashed UIKit; this turns it off
+    /// there without a new build if it ever does again.
+    @AppStorage(DockSettings.browserBlurKey) private var blurOverBrowser = true
     let above: Above
     let composer: Composer
 
@@ -68,8 +77,6 @@ struct TabDock<Above: View, Composer: View>: View {
             box
         }
         .padding(.top, 6)
-        // Opaque, so scrolled content doesn't show through around the box or behind `above`.
-        .background(Theme.page.ignoresSafeArea(edges: .bottom))
     }
 
     private var box: some View {
@@ -80,8 +87,7 @@ struct TabDock<Above: View, Composer: View>: View {
             }
         }
         .padding(inset)
-        .background(shape.fill(Theme.deep))
-        .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
+        .modifier(DockBackground(shape: shape, solid: selection.wrappedValue == .browser && !blurOverBrowser))
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
     }
@@ -115,5 +121,33 @@ struct TabDock<Above: View, Composer: View>: View {
         .buttonStyle(.plain)
         .foregroundStyle(selected ? Theme.ink : Theme.haze)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// The dock box's background. `solid` is the browser page with live blur turned off.
+private struct DockBackground<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let solid: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            // Liquid Glass with a dark tint for contrast. `.identity` keeps the view tree the same
+            // when `solid` flips, so the composer isn't rebuilt on a tab switch.
+            content
+                .background { if solid { shape.fill(Theme.deep.opacity(0.94)) } }
+                .glassEffect(solid ? Glass.identity : Glass.regular.tint(Theme.deep.opacity(0.35)), in: shape)
+        } else {
+            // Live frosted glass over the page, with a dark tint for contrast.
+            content
+                .background {
+                    if solid {
+                        shape.fill(Theme.deep.opacity(0.94))
+                    } else {
+                        shape.fill(.ultraThinMaterial)
+                            .overlay(shape.fill(Theme.deep.opacity(0.5)))
+                    }
+                }
+                .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
+        }
     }
 }

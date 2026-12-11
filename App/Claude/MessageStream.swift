@@ -22,7 +22,10 @@ struct MessageStream {
         guard let event = try? JSONValue.decode(Data(payload.utf8)) else { return nil }
         switch event["type"]?.stringValue {
         case "message_start":
-            inputTokens = event["message"]?["usage"]?["input_tokens"]?.intValue ?? 0
+            // Cached and newly cached input count too: they're part of what the model read.
+            let usage = event["message"]?["usage"]
+            inputTokens = (usage?["input_tokens"]?.intValue ?? 0) + (usage?["cache_read_input_tokens"]?.intValue ?? 0)
+                + (usage?["cache_creation_input_tokens"]?.intValue ?? 0)
         case "content_block_start":
             guard let index = event["index"]?.intValue, var block = event["content_block"] else { return nil }
             while blocks.count <= index { blocks.append(.null) }

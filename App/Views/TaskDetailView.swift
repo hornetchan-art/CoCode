@@ -16,7 +16,10 @@ struct TaskDetailView: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var importingFile = false
     @State private var confirmDelete = false
+    /// Whether this screen is showing; polling runs only while it is and the app is active.
+    @State private var visible = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
 
     init(id: String, center: TaskCenter) {
         _watcher = StateObject(wrappedValue: TaskWatcher(id: id, center: center))
@@ -33,9 +36,10 @@ struct TaskDetailView: View {
                         if watcher.earlierStart > 0 {
                             Button {
                                 Task {
+                                    let firstRow = watcher.transcript.idBase
                                     let added = await watcher.loadEarlier()
                                     // Keep the reader where they were: the old first row moved down.
-                                    if added > 0 { proxy.scrollTo(added, anchor: .top) }
+                                    if added > 0 { proxy.scrollTo(firstRow, anchor: .top) }
                                 }
                             } label: {
                                 Label(watcher.loadingEarlier ? L.t("加载中…", "Loading…") : L.t("加载更早的消息", "Load earlier messages"),
@@ -45,8 +49,8 @@ struct TaskDetailView: View {
                             .buttonStyle(PillButtonStyle())
                             .disabled(watcher.loadingEarlier)
                         }
-                        ForEach(Array(watcher.transcript.rows.enumerated()), id: \.offset) { _, row in
-                            rowView(row)
+                        ForEach(watcher.transcript.identifiedRows) { item in
+                            rowView(item.row)
                         }
                         if active && watcher.approvals.isEmpty {
                             HStack(spacing: 8) {
@@ -66,6 +70,13 @@ struct TaskDetailView: View {
                 // earlier ones loaded at the top.
                 .defaultScrollAnchor(.bottom)
                 .scrollDismissesKeyboard(.interactively)
+                // Same as the chat: scroll to the newest row once the dock's height is known.
+                .onAppear {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
                 .onChange(of: watcher.transcript.rows.last) { _, _ in withAnimation { proxy.scrollTo("bottom") } }
             }
             if !watcher.transcript.todos.isEmpty {
@@ -109,11 +120,25 @@ struct TaskDetailView: View {
         }
         .confirmationDialog(L.t("删除这个任务的记录？代码改动不会撤销。", "Delete this task's record? Code changes stay."), isPresented: $confirmDelete) {
             Button(L.t("删除", "Delete"), role: .destructive) {
-                Task { try? await tasks.delete(id: watcher.id); dismiss() }
+                Task {
+                    do {
+                        try await tasks.delete(id: watcher.id)
+                        dismiss()
+                    } catch {
+                        // Stay on the task, so a failed delete doesn't look like a done one.
+                        watcher.error = error.localizedDescription
+                    }
+                }
             }
         }
-        .onAppear { watcher.start() }
-        .onDisappear { watcher.stop() }
+        .sensoryFeedback(.warning, trigger: watcher.approvals.count) { old, new in new > old }
+        .sensoryFeedback(.success, trigger: active) { old, new in old && !new }
+        .onAppear { visible = true; if phase == .active { watcher.start() } }
+        .onDisappear { visible = false; watcher.stop() }
+        // No polling in the background: each poll is an SSH command, and nobody is watching.
+        .onChange(of: phase) { _, now in
+            if now == .active, visible { watcher.start() } else if now == .background { watcher.stop() }
+        }
         // The mode changes on the server when a plan is approved; effort is the task's own.
         .onChange(of: watcher.summary?.mode) { _, value in
             if let m = value.flatMap(TaskMode.init(rawValue:)) { mode = m }

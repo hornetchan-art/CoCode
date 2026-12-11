@@ -2,7 +2,7 @@
 
 An iPhone app for chatting with Claude and getting work done, in the look of [VISION-Ping](https://github.com/hornetchan-art/VISION-Ping) and [Vpin](https://github.com/hornetchan-art/Vpin):
 
-- **Chat** like OpenCat: the Anthropic Messages API with your own key, streaming, Markdown and code blocks, images, model picker.
+- **Chat** like OpenCat: the Anthropic Messages API with your own key, streaming, Markdown and code blocks, images, a model picker per chat, and bots: presets with their own instructions, model, temperature and tools (hold the new-chat button to pick one; share one as a link). All chats are searchable; you can rename, export as Markdown, regenerate the last reply or edit and resend the last message, see the tokens each chat used, and back up every chat and bot to a file.
 - **In-app browser** that the chat can drive: open pages, read them, click, type, scroll, take screenshots. You watch it happen and approve risky steps.
 - **Claude Code on your VPS over SSH**: start a task in a folder on the server, watch it live, approve its tool calls from the phone, follow up in the same session. It keeps running when you close the app. While it works you can add messages, interrupt it, or change its permission level; you answer its questions and approve its plans on the phone, attach photos and files, use slash commands and skills, pick the effort level, and follow its todo list.
 - **Browsers for VPS tasks**: a Chrome on the VPS (Playwright MCP, headed in a virtual display), or Chrome on your own Mac through an SSH tunnel.
@@ -66,6 +66,14 @@ Every push builds an unsigned `CoCode.ipa` (Actions → a run → Artifacts). In
 
 To build locally: `brew install xcodegen && xcodegen && open CoCode.xcodeproj`.
 
+## Housekeeping on the server
+
+Deleting a task also removes the files uploaded for its last run. Tasks → ⋯ deletes the records of tasks that ended over 7, 30 or 90 days ago (`cocode-run prune <days>`); running ones stay. Uploads and finished background jobs' files older than 14 days are removed automatically, at most twice a day, and each task's `supervisor.log` keeps only its newest part once it passes 1 MB.
+
+## Notifications
+
+Settings → Notifications turns on a background check: while CoCode is closed, iOS wakes it now and then (at most every 15 minutes, less often in Low Power Mode or when you rarely open the app) to list the current server's tasks, and it notifies you when one finishes, fails or waits for your OK. These are local notifications, so they work with a free Apple ID.
+
 ## Safety
 
 - The API key, server passwords and the SSH private key are stored in the iOS Keychain on this device only.
@@ -78,10 +86,11 @@ To build locally: `brew install xcodegen && xcodegen && open CoCode.xcodeproj`.
 |------|------------|
 | `App/Chat/` | Conversations, tool definitions, the tool loop |
 | `App/Browser/` | In-app browser and the page script the tools use |
-| `App/SSH/` | SSH session (Citadel), host-key check, `cocode-run` client |
+| `App/SSH/` | SSH session (Citadel), host-key check, `cocode-run` client (tasks; `+ChatTools` for the chat's terminal, files and jobs; `+Setup` for installing and configuring) |
 | `App/Tasks/` | Task list, live transcript, approvals |
 | `App/Claude/` | Messages API client and stream parser |
-| `server/` | `cocode-run`, `cocode-approve`, `cocode-sudo`, `install.sh` (Python 3 standard library) |
+| `server/` | `cocode-run`, `cocode-approve`, `cocode-sudo`, `install.sh` (Python 3 standard library); tests in `server/tests` (`python3 -m unittest discover -s server/tests`) |
+| `Tests/` | Unit tests for chats, bots, requests and the task transcript (`xcodebuild test -scheme CoCodeTests`) |
 | `mac/` | Mac Chrome bridge |
 
 ## License

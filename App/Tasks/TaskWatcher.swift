@@ -36,10 +36,13 @@ final class TaskWatcher: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 let more = await self.pollOnce()
-                let active = self.summary?.isActive ?? true
-                // Fast while something happens, slow when idle.
-                let delay: UInt64 = more ? 0 : (active ? 1_500_000_000 : 6_000_000_000)
-                try? await Task.sleep(nanoseconds: delay)
+                if more { continue }
+                // Every 1.5 s while it works. Idle, every 15 s, checked in steps so a run
+                // started meanwhile (a follow-up polls once itself) is followed closely again.
+                for _ in 0 ..< ((self.summary?.isActive ?? true) ? 1 : 10) {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if Task.isCancelled || self.summary?.isActive == true { break }
+                }
             }
         }
     }
@@ -93,9 +96,11 @@ final class TaskWatcher: ObservableObject {
             loadedText = earlier.events + loadedText
             var rebuilt = TaskTranscript()
             rebuilt.ingest(loadedText)
+            let added = max(0, rebuilt.rows.count - before)
+            rebuilt.idBase = transcript.idBase - added
             transcript = rebuilt
             earlierStart = earlier.start
-            return max(0, transcript.rows.count - before)
+            return added
         } catch {
             self.error = error.localizedDescription
             return 0
