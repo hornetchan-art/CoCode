@@ -87,16 +87,7 @@ struct TabDock<Above: View, Composer: View>: View {
             }
         }
         .padding(inset)
-        // Live frosted glass over the page, with a dark tint for contrast.
-        .background {
-            if selection.wrappedValue == .browser && !blurOverBrowser {
-                shape.fill(Theme.deep.opacity(0.94))
-            } else {
-                shape.fill(.ultraThinMaterial)
-                    .overlay(shape.fill(Theme.deep.opacity(0.5)))
-            }
-        }
-        .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
+        .modifier(DockBackground(shape: shape, solid: selection.wrappedValue == .browser && !blurOverBrowser))
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
     }
@@ -130,5 +121,33 @@ struct TabDock<Above: View, Composer: View>: View {
         .buttonStyle(.plain)
         .foregroundStyle(selected ? Theme.ink : Theme.haze)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// The dock box's background. `solid` is the browser page with live blur turned off.
+private struct DockBackground<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let solid: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            // Liquid Glass with a dark tint for contrast. `.identity` keeps the view tree the same
+            // when `solid` flips, so the composer isn't rebuilt on a tab switch.
+            content
+                .background { if solid { shape.fill(Theme.deep.opacity(0.94)) } }
+                .glassEffect(solid ? Glass.identity : Glass.regular.tint(Theme.deep.opacity(0.35)), in: shape)
+        } else {
+            // Live frosted glass over the page, with a dark tint for contrast.
+            content
+                .background {
+                    if solid {
+                        shape.fill(Theme.deep.opacity(0.94))
+                    } else {
+                        shape.fill(.ultraThinMaterial)
+                            .overlay(shape.fill(Theme.deep.opacity(0.5)))
+                    }
+                }
+                .overlay(shape.strokeBorder(Theme.faint, lineWidth: 1))
+        }
     }
 }

@@ -36,19 +36,28 @@ extension Color {
 }
 
 /// VISION-Ping's outlined pill button; `filled` fills it with ink.
+/// On iOS 26 it is a Liquid Glass capsule instead (ink-tinted when `filled`).
 struct PillButtonStyle: ButtonStyle {
     var filled = false
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let label = configuration.label
             .font(Theme.text(13, .medium))
             .foregroundStyle(filled ? Theme.page : Theme.ink)
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .background(Capsule().fill(filled ? Theme.ink : Color.clear))
-            .overlay(Capsule().strokeBorder(filled ? Theme.ink : (configuration.isPressed ? Theme.ink : Theme.faint), lineWidth: 1))
             .contentShape(Capsule())
-            .opacity(configuration.isPressed ? 0.8 : 1)
+        if #available(iOS 26, *) {
+            label
+                .glassEffect(.regular.tint(filled ? Theme.ink : nil).interactive(isEnabled), in: Capsule())
+                .opacity(isEnabled ? 1 : 0.5)
+        } else {
+            label
+                .background(Capsule().fill(filled ? Theme.ink : Color.clear))
+                .overlay(Capsule().strokeBorder(filled ? Theme.ink : (configuration.isPressed ? Theme.ink : Theme.faint), lineWidth: 1))
+                .opacity(configuration.isPressed ? 0.8 : 1)
+        }
     }
 }
 
@@ -83,7 +92,9 @@ struct Card<Content: View>: View {
         VStack(alignment: .leading, spacing: 8) { content }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Theme.wash))
+            .glassSurface(RoundedRectangle(cornerRadius: 14, style: .continuous)) {
+                RoundedRectangle(cornerRadius: 10).fill(Theme.wash)
+            }
     }
 }
 
@@ -94,8 +105,10 @@ struct FieldStyle: ViewModifier {
             .font(Theme.text(15))
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.wash))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.faint, lineWidth: 1))
+            .glassSurface(RoundedRectangle(cornerRadius: 10, style: .continuous), tint: Theme.deep.opacity(0.3)) {
+                RoundedRectangle(cornerRadius: 8).fill(Theme.wash)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.faint, lineWidth: 1))
+            }
     }
 }
 
@@ -110,6 +123,18 @@ struct ComposerBox: ViewModifier {
 }
 
 extension View {
+    /// Liquid Glass in `shape` on iOS 26 and later; before that, `fallback` drawn behind the view.
+    @ViewBuilder
+    func glassSurface<S: Shape, F: View>(_ shape: S, tint: Color? = nil, interactive: Bool = false,
+                                         @ViewBuilder fallback: () -> F) -> some View
+    {
+        if #available(iOS 26, *) {
+            glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+        } else {
+            background { fallback() }
+        }
+    }
+
     func fieldStyle() -> some View { modifier(FieldStyle()) }
 
     func composerBox() -> some View { modifier(ComposerBox()) }
